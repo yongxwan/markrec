@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+env/
+.python-version
+
+# 打包产物
+*.spec
+*.msi
+*.wixobj
+*.wixpdb
+installer/AppFiles.wxs
+obj/
+*.exe
+*.app/
+
+# 录屏与截图输出（避免把私人内容推到公开仓库）
+*.mp4
+*.mkv
+*.mov
+*.wav
+MarkRec_*.png
+recordings/
+output/
+
+# 编辑器
+.vscode/
+.idea/
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+*.swp
+.DS_Store
+Thumbs.db
+
+# 本地配置与日志
+settings.json
+*.log
+
+# 免安装 exe 的中间目录
+dist-exe/
+build-exe/
+
+
+# 历史发布压缩包（走 Release 附件，不进仓库）
+markrec-v*.zip

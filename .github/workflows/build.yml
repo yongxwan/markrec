@@ -1,0 +1,86 @@
+name: build
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}" -replace '^v', ''
+          if ($v -notmatch '^\d+\.\d+\.\d+$') {
+            $line = Select-String -Path "markrec\__init__.py" -Pattern '__version__\s*=\s*"([^"]+)"'
+            $v = $line.Matches[0].Groups[1].Value
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build portable exe
+        shell: pwsh
+        run: ./installer/build-exe.ps1 -Version ${{ steps.ver.outputs.version }}
+
+
+      - name: Upload portable exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarkRec-portable-exe
+          path: "MarkRec-Portable-*.exe"
+
+      - name: Attach exe to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "MarkRec-Portable-*.exe"
+          generate_release_notes: true
+
+  msi:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Resolve version
+        id: ver
+        shell: pwsh
+        run: |
+          $v = "${{ github.ref_name }}" -replace '^v', ''
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { $v = '0.0.0' }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: Build MSI
+        shell: pwsh
+        run: ./installer/build-msi.ps1 -Version ${{ steps.ver.outputs.version }}
+
+      - name: Upload MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarkRec-msi
+          path: "*.msi"
+
+      - name: Attach MSI to release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: "*.msi"
+

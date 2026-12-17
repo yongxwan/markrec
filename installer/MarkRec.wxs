@@ -1,0 +1,299 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MarkRec MSI 安装包（WiX v5）
+
+  构建：
+    powershell -ExecutionPolicy Bypass -File installer\build-msi.ps1
+
+  单独编译（先跑 PyInstaller，再跑 python installer\harvest.py 生成 AppFiles.wxs（Source 路径相对仓库根，构建时需在仓库根执行））：
+    wix build installer\MarkRec.wxs installer\AppFiles.wxs ^
+        -arch x64 -d Version=0.3.11 -o MarkRec-0.3.11-x64.msi
+
+  设计说明：
+  - 向导是手写的（不用 WixUI 扩展）：v4 起内置对话框不能被同名覆盖，
+    而我们需要在「完成」页塞一个复选框，并且全中文界面。
+    副作用是少一个 WixToolset.UI.wixext 依赖，CI 更好跑。
+  - 对话框按 493×312 设计，与 assets/dialog.bmp 1:1 贴合，不做缩放。
+  - 安装完成页的「创建桌面快捷方式」复选框绑 CREATEDESKTOPSHORTCUT（默认 1），
+    点「完成」时用 Type 34 自定义动作调 PowerShell 写 .lnk；
+    卸载时由 DesktopShortcutCleanup 组件里的 RemoveFile 清理。
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <?define Version = "0.3.11" ?>
+
+  <Package Name="MarkRec"
+           Manufacturer="MarkRec Project"
+           Version="$(var.Version)"
+           UpgradeCode="5C3B7E14-9A62-4F0D-8B31-2D6E4A7C91F5"
+           Language="2052"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <!-- AllowSameVersionUpgrades：同版本重打包（ProductCode 变了、版本号没变）也能当成升级处理，
+         否则重装同一个版本会出现两条「应用和功能」记录。开发期反复打包很需要这个。 -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="已经安装了更新版本的 MarkRec，请先在「应用和功能」里卸载旧版本。" />
+    <!-- CompressionLevel="high" 用 LZX:20 压 cab，比默认 MSZIP 小 20%~35%，
+         代价是安装时解压稍慢（多几秒），换来下载体积明显变小。 -->
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="MarkRecIcon" SourceFile="markrec/assets/icon.ico" />
+    <Property Id="ARPPRODUCTICON" Value="MarkRecIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <!-- 完成页复选框绑定的属性，默认勾选 -->
+    <Property Id="CREATEDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <!-- 安装目录：PathEdit 控件与 SetTargetPath 都用这个属性 -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" Secure="yes" />
+    <Property Id="DefaultUIFont" Value="MR_Body" />
+
+    <!-- 目录 -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="MarkRec" />
+    </StandardDirectory>
+    <!-- 全用户开始菜单 / 桌面：perMachine 安装写到 Public 下，避免 ICE38/57 的「用户配置」冲突 -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppProgramMenuDir" Name="MarkRec" />
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- 开始菜单快捷方式：由 MSI 创建，卸载时一并删除。
+         perMachine 安装时 ProgramMenuFolder / DesktopFolder 都解析成「所有用户」位置，
+         这里 keypath 用 HKLM，语义上是对的；代价是 wix msi validate 会报 ICE38/43/57，
+         这几条规则假设的是 per-user 安装，属于已知误报。
+         桌面快捷方式由自定义动作按勾选状态创建，RemoveFile 负责卸载清理
+         （RemoveFile 可以指定和组件本身不同的 Directory）。 -->
+    <Component Id="StartMenuShortcut" Directory="AppProgramMenuDir" Guid="8A1D4F62-3C57-4B90-A6E8-71C2D5B93F04">
+      <Shortcut Id="StartMenuLnk"
+                Name="MarkRec"
+                Description="录屏 / 标注 / 截屏"
+                Target="[INSTALLFOLDER]MarkRec.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="MarkRecIcon" />
+      <RemoveFolder Id="RemoveAppProgramMenuDir" Directory="AppProgramMenuDir" On="uninstall" />
+      <RemoveFile Id="RemoveDesktopLnk" Directory="DesktopFolder" Name="MarkRec.lnk" On="uninstall" />
+      <RegistryValue Root="HKLM" Key="Software\MarkRec" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <Feature Id="Main" Title="MarkRec" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+
+    <!-- 创建桌面快捷方式：Type 34（目录 + 命令行），不依赖已废弃的 VBScript。
+         Target 列在 MSI 里上限 255 字符（ICE03），所以命令压到最短：
+         不设 WorkingDirectory/IconLocation，快捷方式仍会从 exe 自带图标取图。
+
+         重要：这个动作由完成页的「完成」按钮触发，跑在 UI 进程里（未提权），
+         所以只能写「当前用户」的桌面。写 [DesktopFolder]（= C:\Users\Public\Desktop）
+         会因拒绝访问而静默失败——Return="ignore" 把错误吞了，复选框看起来没反应。
+         桌面路径用 WScript.Shell 的 SpecialFolders('Desktop') 取，兼容 OneDrive 重定向；
+         注意不能写 [Environment]::GetFolderPath，MSI 会把 [Environment] 当成属性引用吃掉。 -->
+    <CustomAction Id="CreateDesktopShortcut"
+                  Directory="INSTALLFOLDER"
+                  Execute="immediate"
+                  Return="ignore"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -c &quot;$w=New-Object -ComObject WScript.Shell;$d=$w.SpecialFolders('Desktop');$s=$w.CreateShortcut($d+'\MarkRec.lnk');$s.TargetPath='[INSTALLFOLDER]MarkRec.exe';$s.Save()&quot;" />
+
+    <!-- 卸载时删快捷方式：这个跑在提权的服务端，用户桌面和公共桌面的都能删掉 -->
+    <CustomAction Id="RemoveDesktopShortcut"
+                  Directory="INSTALLFOLDER"
+                  Execute="immediate"
+                  Return="ignore"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -c &quot;$w=New-Object -ComObject WScript.Shell;foreach($k in 'Desktop','AllUsersDesktop'){$p=$w.SpecialFolders($k)+'\MarkRec.lnk';if(Test-Path $p){Remove-Item $p -Force}}&quot;" />
+
+    <!-- 向导背景图：显式放进 Binary 表，Bitmap 控件的 Text 直接引用 Binary 行名。
+         不用 [WixUIBackgroundBmp] 那种属性写法——没有 WixUI 扩展时那个属性并不存在，
+         位图不会被嵌进包里，对话框就成了灰底（ICE17 也会提示）。 -->
+    <Binary Id="MarkRecBackground" SourceFile="installer/assets/dialog.jpg" />
+
+    <UI>
+      <!-- 字体：\{\MR_Title} / \{\MR_Small} 在 Control.Text 里引用 -->
+      <TextStyle Id="MR_Title" FaceName="Microsoft YaHei UI" Size="15" Bold="yes" />
+      <TextStyle Id="MR_Body" FaceName="Microsoft YaHei UI" Size="9" />
+      <TextStyle Id="MR_Small" FaceName="Microsoft YaHei UI" Size="8" />
+
+      <!-- 背景：493×312，与对话框 1:1，左侧是品牌条 -->
+      <!-- 1. 欢迎 -->
+      <Dialog Id="WelcomeDlg" Width="493" Height="312" Title="MarkRec 安装向导" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}欢迎使用 MarkRec" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="34"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="一条悬浮工具条，录屏、截屏、长截图都在里面。" />
+        <Control Id="BodyText" Type="Text" X="200" Y="120" Width="270" Height="60"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="这个向导会把 MarkRec 装到你的电脑上。点击「下一步」继续，点击「取消」退出。" />
+        <Control Id="HintText" Type="Text" X="200" Y="196" Width="270" Height="40"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="MarkRec 会装到 Program Files，安装过程需要管理员权限。" />
+
+        <Control Id="Next" Type="PushButton" X="344" Y="282" Width="66" Height="20"
+                 Default="yes" Text="下一步(&amp;N) &gt;">
+          <Publish Event="NewDialog" Value="InstallDirDlg" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="416" Y="282" Width="57" Height="20"
+                 Cancel="yes" Text="取消">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- 2. 安装位置 -->
+      <Dialog Id="InstallDirDlg" Width="493" Height="312" Title="MarkRec 安装向导" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}选择安装位置" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="34"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="MarkRec 将安装到下面的文件夹，也可以直接改成别的路径。" />
+
+        <Control Id="PathLabel" Type="Text" X="200" Y="122" Width="270" Height="16"
+                 Transparent="yes" NoPrefix="yes" Text="安装到：" />
+        <Control Id="PathEdit" Type="PathEdit" X="200" Y="140" Width="270" Height="18"
+                 Property="WIXUI_INSTALLDIR" Indirect="yes" />
+        <Control Id="SpaceText" Type="Text" X="200" Y="168" Width="270" Height="32"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="大约需要 280 MB 磁盘空间，不含录制产生的视频文件。" />
+
+        <Control Id="Back" Type="PushButton" X="276" Y="282" Width="62" Height="20" Text="&lt; 上一步(&amp;B)">
+          <Publish Event="NewDialog" Value="WelcomeDlg" />
+        </Control>
+        <Control Id="Next" Type="PushButton" X="344" Y="282" Width="66" Height="20"
+                 Default="yes" Text="安装(&amp;I)">
+          <!-- Value 必须是格式化后的 [WIXUI_INSTALLDIR]：不写方括号时 SetTargetPath
+               拿到的是字面量目录 id（"INSTALLFOLDER"），会报「路径 INSTALLFOLDER 无效」 -->
+          <Publish Event="SetTargetPath" Value="[WIXUI_INSTALLDIR]" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="416" Y="282" Width="57" Height="20"
+                 Cancel="yes" Text="取消">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- 3. 安装进度（无模式，由 InstallUISequence 在 ExecuteAction 前拉起） -->
+      <Dialog Id="ProgressDlg" Width="493" Height="312" Title="正在安装 MarkRec"
+              Modeless="yes" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}正在安装" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="34"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="正在复制文件，请稍候。可以随时点「取消」中止安装。" />
+
+        <!-- ActionText 是 MSI 的保留控件名，会自动接收各步骤的进度文案 -->
+        <Control Id="ActionText" Type="Text" X="200" Y="130" Width="270" Height="60"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Small}正在准备…" />
+
+        <Control Id="Cancel" Type="PushButton" X="416" Y="282" Width="57" Height="20"
+                 Cancel="yes" Text="取消">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <!-- 4. 完成：带「创建桌面快捷方式」复选框 -->
+      <Dialog Id="ExitDialog" Width="493" Height="312" Title="MarkRec 安装完成" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}安装完成" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="34"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="MarkRec 已经装好了，从开始菜单就能打开它。" />
+        <Control Id="InstallPath" Type="Text" X="200" Y="110" Width="270" Height="32"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Small}安装位置：[INSTALLFOLDER]" />
+
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="200" Y="150" Width="270" Height="18"
+                 Text="创建桌面快捷方式(&amp;D)"
+                 Property="CREATEDESKTOPSHORTCUT" CheckBoxValue="1" />
+
+        <Control Id="Finish" Type="PushButton" X="344" Y="282" Width="66" Height="20"
+                 Default="yes" Cancel="yes" Text="完成">
+          <Publish Event="DoAction" Value="CreateDesktopShortcut"
+                   Condition="CREATEDESKTOPSHORTCUT=&quot;1&quot;" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+      </Dialog>
+
+      <!-- 5. 取消确认 -->
+      <Dialog Id="CancelDlg" Width="260" Height="90" Title="MarkRec 安装向导" NoMinimize="yes">
+        <Control Id="Question" Type="Text" X="20" Y="18" Width="220" Height="30"
+                 NoPrefix="yes" Text="确定要取消 MarkRec 的安装吗？" />
+        <Control Id="Yes" Type="PushButton" X="120" Y="58" Width="60" Height="18" Default="yes" Text="是(&amp;Y)">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+        <Control Id="No" Type="PushButton" X="186" Y="58" Width="60" Height="18" Cancel="yes" Text="否(&amp;N)">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <!-- 6. 用户中途取消 -->
+      <Dialog Id="UserExit" Width="493" Height="312" Title="MarkRec 安装已取消" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}安装已取消" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="60"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="安装没有完成，也没有对系统做任何更改。随时可以重新运行安装包。" />
+        <Control Id="Finish" Type="PushButton" X="344" Y="282" Width="66" Height="20"
+                 Default="yes" Cancel="yes" Text="完成">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- 7. 安装失败 -->
+      <Dialog Id="FatalError" Width="493" Height="312" Title="MarkRec 安装失败" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}安装没有完成" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="34"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="安装过程被中断，改动已经回滚。" />
+        <Control Id="ErrorText" Type="Text" X="200" Y="112" Width="270" Height="60"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="{\MR_Small}常见原因：目标文件夹被占用、磁盘空间不足、或者被安全软件拦截。错误记录在 %TEMP% 下最近一次的 MSI*.log。" />
+        <Control Id="Finish" Type="PushButton" X="344" Y="282" Width="66" Height="20"
+                 Default="yes" Cancel="yes" Text="完成">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+    </UI>
+
+    <!-- 安装顺序：欢迎 → 进度 → 执行 → 完成页 -->
+    <InstallUISequence>
+      <Show Dialog="WelcomeDlg" Before="ProgressDlg" Condition="NOT Installed" />
+      <Show Dialog="ProgressDlg" Before="ExecuteAction" Condition="NOT Installed" />
+      <Show Dialog="ExitDialog" OnExit="success" Condition="NOT Installed" />
+      <Show Dialog="UserExit" OnExit="cancel" Condition="NOT Installed" />
+      <Show Dialog="FatalError" OnExit="error" Condition="NOT Installed" />
+    </InstallUISequence>
+
+    <!-- 卸载时清掉桌面快捷方式（用户桌面 + 公共桌面都试一遍） -->
+    <!-- 「应用和功能」里的安装位置：Property 表里不能写 [INSTALLFOLDER]（WIX1077），
+         只能用 Type 51 在运行时把路径塞进去，ARP 在 InstallFinalize 时读它。 -->
+    <CustomAction Id="SetARPInstallLocation" Property="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" />
+    <InstallExecuteSequence>
+      <Custom Action="SetARPInstallLocation" After="CostFinalize" Condition="NOT Installed" />
+      <Custom Action="RemoveDesktopShortcut" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
+
+    <AdminUISequence>
+      <Show Dialog="WelcomeDlg" Before="ProgressDlg" Condition="1" />
+      <Show Dialog="ProgressDlg" Before="ExecuteAction" Condition="1" />
+      <Show Dialog="ExitDialog" OnExit="success" Condition="1" />
+      <Show Dialog="UserExit" OnExit="cancel" Condition="1" />
+      <Show Dialog="FatalError" OnExit="error" Condition="1" />
+    </AdminUISequence>
+  </Package>
+</Wix>
