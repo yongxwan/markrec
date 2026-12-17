@@ -13,7 +13,7 @@
         MarkRec-<版本>-x64.msi
 #>
 param(
-    [string]$Version = "0.3.12",
+    [string]$Version = "0.3.13",
     # 指定解释器（虚拟环境 / 多版本并存时用），默认走 PATH 里的 python
     [string]$Python = "python",
     [switch]$SkipDeps,
