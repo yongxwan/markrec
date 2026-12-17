@@ -250,6 +250,45 @@ git push origin v0.3.12
 
 6. 到 Releases 页面润色 release notes（CI 生成的通常要手写补充）。
 
+### 9.1 用 gh CLI 发版（本项目 v0.3.11 实际走的路）
+
+网页上传附件对单文件有 2 GB 上限，用脚本/自动化上传时限制更低（64 MiB），而 `MarkRec-Portable-*.exe` 有 104 MB，网页这条路走不通。用 GitHub 官方 CLI 最省事：
+
+```powershell
+# 1) 下载便携版，解包到 ~\gh（不需要管理员权限）
+$ProgressPreference = 'SilentlyContinue'
+Invoke-WebRequest 'https://github.com/cli/cli/releases/download/v2.108.0/gh_2.108.0_windows_amd64.zip' -OutFile "$env:TEMP\gh.zip"
+Expand-Archive "$env:TEMP\gh.zip" -DestinationPath "$env:USERPROFILE\gh" -Force
+
+# 2) 设备码登录：终端会打印形如 1F50-F4B8 的码，
+#    浏览器打开 https://github.com/login/device 输入即可（不用密码、不用建 PAT）
+& "$env:USERPROFILE\gh\bin\gh.exe" auth login -h github.com -p https -w
+& "$env:USERPROFILE\gh\bin\gh.exe" auth status          # 应显示 Logged in ... account yongxwan
+
+# 3) 建 release 并一次挂上两个附件（--latest 标成 latest）
+& "$env:USERPROFILE\gh\bin\gh.exe" release create v0.3.11 --target main `
+  --title "MarkRec v0.3.11" --notes-file notes.md --latest `
+  MarkRec-0.3.11-x64.msi MarkRec-Portable-0.3.11-x64.exe
+```
+
+核对结果：
+
+```powershell
+& "$env:USERPROFILE\gh\bin\gh.exe" release view v0.3.11 --repo yongxwan/markrec
+& "$env:USERPROFILE\gh\bin\gh.exe" api repos/yongxwan/markrec/releases/latest --jq '.assets[] | "\(.name) \(.size) \(.state)"'
+```
+
+两个附件都应是 `state=uploaded`，大小与本地一致（MSI 66.8 MB / 108.9 MB 的 exe）。
+
+顺带把 CI 的写权限打开（否则 tag 触发的 workflow 建不了 release）：
+
+```powershell
+& "$env:USERPROFILE\gh\bin\gh.exe" api -X PUT repos/yongxwan/markrec/actions/permissions/workflow `
+  -F default_workflow_permissions=write -F can_approve_pull_request_reviews=false
+```
+
+> 注意：网页（或 API）创建的 tag 不会触发 `push` 事件，所以用 `gh release create` 建 Release 不会让 CI 重复构建；要跑 CI 得用 `git push origin v0.3.12`。
+
 ---
 
 ## 10. 许可证与合规（开源后别踩的坑）
