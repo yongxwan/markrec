@@ -6,7 +6,7 @@ GDI BitBlt，被排除的窗口不会出现在抓到的画面里（实测有效�
 
 from __future__ import annotations
 
-from PySide6.QtCore import QRectF, Qt, Signal
+from PySide6.QtCore import QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (
     QButtonGroup,
@@ -95,6 +95,21 @@ class RecordBar(QWidget):
         self._dragged = False
         self._build()
         self._place()
+        # 录制期间的胶囊同样会被别的程序挤下去，定时补回最顶层
+        self._top_timer = QTimer(self)
+        self._top_timer.setInterval(1200)
+        self._top_timer.timeout.connect(self._keep_on_top)
+        self._top_timer.start()
+
+    def _keep_on_top(self) -> None:
+        try:
+            from ..win32 import enforce_topmost, is_topmost
+
+            hwnd = int(self.winId())
+            if not is_topmost(hwnd):
+                enforce_topmost(hwnd)
+        except Exception:
+            pass
 
     def _build(self) -> None:
         layout = QHBoxLayout(self)

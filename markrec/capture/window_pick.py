@@ -24,6 +24,7 @@ class WindowPicker(QWidget):
         self._geo = Geometry.current()
         self._image = None
         self._target: WindowHandle | None = None
+        self._busy = False
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool | Qt.NoDropShadowWindowHint
@@ -51,6 +52,8 @@ class WindowPicker(QWidget):
     # ------------------------------------------------------------ 悬停探测
     def _probe(self) -> None:
         x, y = cursor_pos()
+        # 不能用 WindowFromPoint：光标下压着的就是我们自己的遮罩。按 Z 序枚举时
+        # 会把 Tool 窗口跳过，正好落到用户真正想抓的那个窗口上。
         target = window_at(x, y)
         if target is None or (self._target and target.hwnd == self._target.hwnd):
             return
@@ -136,18 +139,41 @@ class WindowPicker(QWidget):
             return
         if self._target is None:
             return
+        if self._busy:
+            return
+        self._busy = True
         self._timer.stop()
         target = self._target
         self.hide()
+        # 关键：抓窗口要放到这一轮鼠标事件处理完之后再做。
+        # PrintWindow 是跨进程同步调用，在鼠标消息的处理过程中调用它，
+        # COM 会抛 RPC_E_CANTCALLOUT_ININPUTSYNCCALL(0x8001010D) 直接把进程带走——
+        # 表现就是「点一下、鼠标稍微动一动，软件就闪退」。
+        QTimer.singleShot(80, lambda: self._finish(target))
 
-        image = capture_window(target.hwnd)
+    def _finish(self, target) -> None:  # noqa: ANN001
+        image = None
+        try:
+            image = capture_window(target.hwnd)
+        except Exception:
+            image = None
         if image is None:  # PrintWindow 被拒（部分游戏/受保护窗口）就退回截屏裁剪
-            from ..shot import grab_physical
+            try:
+                from ..shot import grab_physical
 
-            left, top, right, bottom = target.rect
-            image = grab_physical(QRect(left, top, right - left, bottom - top))
-        self.picked.emit(image)
-        self.close()
+                left, top, right, bottom = target.rect
+                image = grab_physical(QRect(left, top, right - left, bottom - top))
+            except Exception:
+                image = None
+        try:
+            if image is not None:
+                self.picked.emit(image)
+            else:
+                self.cancelled.emit()
+        finally:
+            self._timer.stop()
+            self._busy = False
+            self.close()
 
     def keyPressEvent(self, event) -> None:  # noqa: ANN001
         if event.key() == Qt.Key_Escape:

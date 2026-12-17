@@ -221,6 +221,12 @@ class Toolbar(QWidget):
         self._hover_timer.timeout.connect(self._update_opacity)
         self._hover_timer.start()
 
+        # 置顶守护：别的程序把工具条挤下去后自动补回来
+        self._top_timer = QTimer(self)
+        self._top_timer.setInterval(1200)
+        self._top_timer.timeout.connect(self._keep_on_top)
+        self._top_timer.start()
+
         self.toast = Toast()
         _mark("Toast 完成")
 
@@ -378,6 +384,9 @@ class Toolbar(QWidget):
             save_settings(self.settings)
 
     def _show_menu(self, global_pos: QPoint) -> None:
+        QTimer.singleShot(0, lambda: self._exec_menu(global_pos))
+
+    def _exec_menu(self, global_pos: QPoint) -> None:
         menu = QMenu(self)
         menu.setStyleSheet(
             "QMenu { background: #FFFFFF; border: 1px solid rgba(0,0,0,32);"
@@ -422,7 +431,10 @@ class Toolbar(QWidget):
         if not find_ffmpeg():
             self.toast.show_text("缺少 ffmpeg，无法录制（截图仍可用）", self)
         self.hide()
-        QApplication.processEvents()
+        # 这里以前是 QApplication.processEvents()：在按钮的点击处理里强行抽事件循环，
+        # 会把「输入同步调用」的上下文带进后面的建窗/COM 调用，偶发
+        # RPC_E_CANTCALLOUT_ININPUTSYNCCALL(0x8001010D) 直接闪退。
+        # 现在统一用 QTimer.singleShot(0, ...) 推迟到这一轮事件之后再开遮罩。
         return True
 
     def _end_capture(self) -> None:
@@ -431,6 +443,9 @@ class Toolbar(QWidget):
 
     def shot_rect(self) -> None:
         self._begin_capture()
+        QTimer.singleShot(0, self._start_rect_selector)
+
+    def _start_rect_selector(self) -> None:
         selector = RegionSelector(mode="shot")
         selector.selected.connect(self._on_rect_selected)
         selector.cancelled.connect(self._end_capture)
@@ -449,6 +464,9 @@ class Toolbar(QWidget):
 
     def shot_window(self) -> None:
         self._begin_capture()
+        QTimer.singleShot(0, self._start_window_picker)
+
+    def _start_window_picker(self) -> None:
         picker = WindowPicker()
         picker.picked.connect(self._on_window_picked)
         picker.cancelled.connect(self._end_capture)
@@ -460,6 +478,9 @@ class Toolbar(QWidget):
         self._deliver(image)
 
     def shot_full(self) -> None:
+        QTimer.singleShot(0, self._shot_full_now)
+
+    def _shot_full_now(self) -> None:
         geo = Geometry.current()
         try:
             image = grab_physical(geo.to_physical(geo.logical))
@@ -534,6 +555,9 @@ class Toolbar(QWidget):
 
     def shot_scroll(self) -> None:
         self._begin_capture()
+        QTimer.singleShot(0, self._start_scroll_selector)
+
+    def _start_scroll_selector(self) -> None:
         selector = RegionSelector(mode="shot")
         selector.selected.connect(self._start_scrolling)
         selector.cancelled.connect(self._end_capture)
@@ -600,6 +624,11 @@ class Toolbar(QWidget):
         open_in_explorer(target or out_dir)
 
     def open_settings(self) -> None:
+        # 推迟一轮：在按钮的点击处理里直接 exec() 模态框，会把「输入同步调用」
+        # 的上下文带进新窗口的 COM 初始化，偶发 0x8001010D 闪退
+        QTimer.singleShot(0, self._open_settings_dialog)
+
+    def _open_settings_dialog(self) -> None:
         from .settings_dialog import SettingsDialog
 
         dialog = SettingsDialog(self.settings, self)
@@ -631,6 +660,9 @@ class Toolbar(QWidget):
         """每次开录先问一句：录哪儿、片头写什么、录不录声音。"""
         if self.recorder is not None and self.recorder.recording:
             return
+        QTimer.singleShot(0, lambda: self._show_record_setup(mode))
+
+    def _show_record_setup(self, mode: str) -> None:
         from .ui.record_setup import RecordSetupDialog
 
         dialog = RecordSetupDialog(self.settings, mode)
@@ -922,6 +954,23 @@ class Toolbar(QWidget):
         super().showEvent(event)
         self.setWindowOpacity(0.9)
         self._exclude_self()
+        self._keep_on_top()
+
+    def _keep_on_top(self) -> None:
+        """把工具条重新钉到最顶层。
+
+        `Qt.WindowStaysOnTopHint` 只在建窗时设一次 WS_EX_TOPMOST，别的程序
+        （安装器、部分 UWP 应用、全屏切换）可能把它挤下去，而且 Qt 不会自己修回来。
+        定时检查一次，掉了就补回去，这样胶囊不会「打开别的窗口后就不见了」。
+        """
+        try:
+            from .win32 import enforce_topmost, is_topmost
+
+            hwnd = int(self.winId())
+            if not is_topmost(hwnd):
+                enforce_topmost(hwnd)
+        except Exception:
+            pass
 
     def _exclude_self(self) -> None:
         """工具条自己不能被录进画面（截图 / 录屏都走 GDI 抓屏）。"""

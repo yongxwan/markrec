@@ -40,6 +40,18 @@ if IS_WINDOWS:  # pragma: no cover - 平台分支
     gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
     gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
     gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    # 句柄是指针：不声明 argtypes 时 ctypes 会按 C int 传，句柄值一大就 OverflowError
+    # （表现是「抓某些窗口时闪退」）。GetDIBits 的位图句柄也要按指针传。
+    gdi32.GetDIBits.restype = ctypes.c_int
+    gdi32.GetDIBits.argtypes = [
+        wintypes.HDC,
+        wintypes.HBITMAP,
+        wintypes.UINT,
+        wintypes.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        wintypes.UINT,
+    ]
 
 GA_ROOT = 2
 DWMWA_EXTENDED_FRAME_BOUNDS = 9
@@ -145,6 +157,23 @@ def window_under_cursor_root(x: int, y: int) -> Optional[int]:
     return int(root) if root else int(hwnd)
 
 
+def window_info(hwnd: int) -> Optional[WindowHandle]:
+    """只查一个句柄的标题和矩形；窗口没了返回 None（悬停探测用，比整表枚举快两个数量级）。"""
+    if not IS_WINDOWS or not hwnd:
+        return None
+    try:
+        if not user32.IsWindow(wintypes.HWND(hwnd)) or not user32.IsWindowVisible(
+            wintypes.HWND(hwnd)
+        ):
+            return None
+        left, top, right, bottom = _window_rect(hwnd)
+        if right - left < 8 or bottom - top < 8:
+            return None
+        return WindowHandle(hwnd, window_title(hwnd), (left, top, right, bottom))
+    except Exception:
+        return None
+
+
 def window_title(hwnd: int) -> str:
     if not IS_WINDOWS:
         return ""
@@ -154,24 +183,18 @@ def window_title(hwnd: int) -> str:
     return buf.value
 
 
-def capture_window(hwnd: int) -> "Optional[Image.Image]":
-    """PrintWindow 抓窗口完整画面（被遮挡也正确），失败返回 None 让上层退回截屏裁剪。"""
-    if not IS_WINDOWS:
-        return None
+def _print_window_bitmap(hwnd: int, width: int, height: int, flags: int):
+    """把窗口整块画进一张 width×height 的位图，返回 PIL RGB；失败返回 None。"""
     from PIL import Image
 
-    rect = _window_rect(hwnd)
-    width, height = rect[2] - rect[0], rect[3] - rect[1]
-    if width <= 0 or height <= 0:
-        return None
-
     hdc_window = user32.GetWindowDC(wintypes.HWND(hwnd))
+    if not hdc_window:
+        return None
     hdc_mem = gdi32.CreateCompatibleDC(hdc_window)
     hbmp = gdi32.CreateCompatibleBitmap(hdc_window, width, height)
     old = gdi32.SelectObject(hdc_mem, hbmp)
     try:
-        ok = user32.PrintWindow(wintypes.HWND(hwnd), hdc_mem, PW_RENDERFULLCONTENT)
-        if not ok:
+        if not user32.PrintWindow(wintypes.HWND(hwnd), hdc_mem, flags):
             return None
 
         class BITMAPINFOHEADER(ctypes.Structure):
@@ -193,14 +216,113 @@ def capture_window(hwnd: int) -> "Optional[Image.Image]":
         header.biCompression = 0  # BI_RGB
 
         buffer = ctypes.create_string_buffer(width * height * 4)
-        gdi32.GetDIBits(hdc_mem, hbmp, 0, height, buffer, ctypes.byref(header), 0)
+        if not gdi32.GetDIBits(hdc_mem, hbmp, 0, height, buffer, ctypes.byref(header), 0):
+            return None
         image = Image.frombuffer("RGBA", (width, height), buffer, "raw", "BGRA", 0, 1)
         return image.convert("RGB")
+    except Exception:
+        return None
     finally:
         gdi32.SelectObject(hdc_mem, old)
         gdi32.DeleteObject(hbmp)
         gdi32.DeleteDC(hdc_mem)
         user32.ReleaseDC(wintypes.HWND(hwnd), hdc_window)
+
+
+def _trim_pure_black(image: "Image.Image"):
+    """裁掉四周纯黑的填充边（PrintWindow 只画了一部分时留下的黑边）。
+
+    很多老程序是 DPI 不感知的：在 200%/250% 缩放下 PrintWindow 只按「96 DPI 的
+    逻辑尺寸」把内容画在左上角，右边和下边留一大片纯黑 —— 这就是「窗口截图里有
+    大片黑色区域」的来源。这里把纯黑边裁掉，并把内容放大回窗口物理尺寸。
+
+    只在黑边「够纯、够规整」时才动手，避免把深色界面本身当填充裁掉。
+    """
+    import numpy as np
+    from PIL import Image
+
+    arr = np.asarray(image.convert("L"))
+    dark = arr < 8
+    if not dark.any():
+        return image
+    height, width = arr.shape
+    rows = np.where((~dark).any(axis=1))[0]
+    cols = np.where((~dark).any(axis=0))[0]
+    if len(rows) == 0 or len(cols) == 0:
+        return image
+    top, bottom = int(rows[0]), int(rows[-1]) + 1
+    left, right = int(cols[0]), int(cols[-1]) + 1
+    content_h, content_w = bottom - top, right - left
+    # 内容太小 = 多半是 PrintWindow 没画出来（不是黑边填充），交给调用方退回截屏
+    if content_h < height * 0.25 or content_w < width * 0.25:
+        return image
+    if (top, bottom, left, right) == (0, height, 0, width):
+        return image
+    # 内容必须贴着左上角（DPI 虚拟化的典型形态），否则不动
+    if top > 8 or left > 8:
+        return image
+    # 黑边必须几乎纯黑，否则是深色界面本身
+    if bottom < height:
+        pad = arr[bottom:, :]
+        if (pad < 8).mean() < 0.985:
+            return image
+    if right < width:
+        pad = arr[:, right:]
+        if (pad < 8).mean() < 0.985:
+            return image
+    cropped = image.crop((left, top, right, bottom))
+    # 只差几条边（窗口阴影）就直接裁掉；差得多说明是 DPI 虚拟化，放大回窗口物理尺寸
+    if content_w >= width * 0.92 and content_h >= height * 0.92:
+        return cropped
+    return cropped.resize((width, height), Image.LANCZOS)
+
+
+def capture_window(hwnd: int) -> "Optional[Image.Image]":
+    """PrintWindow 抓窗口完整画面（被遮挡也正确），失败返回 None 让上层退回截屏裁剪。
+
+    两次尝试：先按「物理窗口矩形」整块抓再裁掉 DWM 的透明阴影边（Win10/11 的窗口
+    外圈有 7~8 px 抓不到的边），不理想再用老式 `PrintWindow`（0 标志）。
+    """
+    if not IS_WINDOWS:
+        return None
+
+    raw = wintypes.RECT()
+    user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(raw))
+    raw_w, raw_h = raw.right - raw.left, raw.bottom - raw.top
+    frame = _window_rect(hwnd)
+    frame_w, frame_h = frame[2] - frame[0], frame[3] - frame[1]
+    if raw_w <= 0 or raw_h <= 0:
+        return None
+    if frame_w <= 0 or frame_h <= 0:
+        frame = (raw.left, raw.top, raw.right, raw.bottom)
+        frame_w, frame_h = raw_w, raw_h
+
+    best = None
+    for flags in (PW_RENDERFULLCONTENT, 0):
+        image = _print_window_bitmap(hwnd, raw_w, raw_h, flags)
+        if image is None:
+            continue
+        dx, dy = frame[0] - raw.left, frame[1] - raw.top
+        box = (
+            max(0, dx),
+            max(0, dy),
+            min(raw_w, dx + frame_w),
+            min(raw_h, dy + frame_h),
+        )
+        if box[2] - box[0] > 0 and box[3] - box[1] > 0:
+            image = image.crop(box)
+        image = _trim_pure_black(image)
+        if best is None:
+            best = image
+        # 纯黑占比太大 = 只画出了标题栏之类，换下一种画法再试
+        try:
+            import numpy as np
+
+            if float((np.asarray(image.convert("L")) < 8).mean()) < 0.45:
+                return image
+        except Exception:
+            return image
+    return best
 
 
 # ---------------------------------------------------------------- 输入注入
@@ -271,5 +393,45 @@ def exclude_from_capture(hwnd: int) -> bool:
         return False
     try:
         return bool(user32.SetWindowDisplayAffinity(wintypes.HWND(hwnd), WDA_EXCLUDEFROMCAPTURE))
+    except Exception:
+        return False
+
+
+# ---------------------------------------------------------------- 置顶
+GWL_EXSTYLE = -20
+WS_EX_TOPMOST = 0x00000008
+HWND_TOPMOST = -1
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0010
+SWP_NOOWNERZORDER, SWP_SHOWWINDOW = 0x0200, 0x0040
+
+
+def is_topmost(hwnd: int) -> bool:
+    if not IS_WINDOWS:
+        return True
+    try:
+        style = user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE) & 0xFFFFFFFF
+        return bool(style & WS_EX_TOPMOST)
+    except Exception:
+        return True
+
+
+def enforce_topmost(hwnd: int, activate: bool = False) -> bool:
+    """把窗口重新钉到最顶层。
+
+    为什么需要它：`Qt.WindowStaysOnTopHint` 只在建窗那一刻设一次 WS_EX_TOPMOST，
+    之后别的程序（安装器、部分 UWP 应用、切换分辨率/全屏的程序）可能把我们的窗口
+    挤下去，而且 Qt 不会自己修回来——用户看到的就是「胶囊被别的窗口盖住了」。
+    """
+    if not IS_WINDOWS:
+        return False
+    try:
+        flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER
+        if not activate:
+            flags |= SWP_NOACTIVATE
+        return bool(
+            user32.SetWindowPos(
+                wintypes.HWND(hwnd), wintypes.HWND(HWND_TOPMOST), 0, 0, 0, 0, flags
+            )
+        )
     except Exception:
         return False

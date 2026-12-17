@@ -33,7 +33,8 @@ from ..win32 import exclude_from_capture, focus_at, scroll_at
 _MATCH_OK = 0.01         # 重叠区「不对行占比」中位数 ≤ 1% 认为对上了（错 1 px 就 ≥ 40%）
 _MATCH_FAIL = 0.05       # ≥ 5% 认为彻底没对上
 _STILL_EPS = 0.8         # 相邻两帧差异小于它就算「没动」
-_MAX_CANVAS_ROWS = 26000  # 长图上限，防止内存失控
+_STAGNANT_LIMIT = 6      # 连续几次「没动」才算真到底（中间会换位置、加滚动量再试）
+_MAX_CANVAS_ROWS = 26000  # 长图上限（老常量，运行时按宽度重新算）
 
 
 # ---------------------------------------------------------------- 匹配
@@ -225,42 +226,74 @@ def _find_anchor(
     return best_k, best
 
 
+class _Stitcher:
+    """逐帧拼接器：每来一帧就定出「新帧顶部落在长图第几行」，只追加新露出的部分。
+
+    单独做成类是为了让抓帧线程能一边拍一边知道真实位移——滚轮每档在不同程序里
+    差得很远（浏览器约 100 px，Qt 的滚动区域约 60 px），不测出真实位移就没法把
+    「每帧滚多少」调到合适，长页面会早早耗尽帧数上限，看起来就是「没滚到底」。
+    """
+
+    def __init__(self, probe: int = 90) -> None:
+        self.probe = probe
+        self.step_hint: Optional[int] = None
+        self.last_step: Optional[int] = None
+        self.canvas_rgb: Optional[np.ndarray] = None
+        self.canvas_gray: Optional[np.ndarray] = None
+
+    @property
+    def rows(self) -> int:
+        return 0 if self.canvas_gray is None else int(self.canvas_gray.shape[0])
+
+    def push(self, frame: Image.Image) -> Tuple[int, Optional[int]]:
+        """加入一帧，返回 (与上一帧的重叠行数, 本帧测到的滚动量或 None)。"""
+        rgb = np.asarray(frame.convert("RGB"))
+        gray = _gray(frame)
+        if self.canvas_gray is None:
+            self.canvas_rgb, self.canvas_gray = rgb, gray
+            self.last_step = None
+            return int(frame.height), None
+
+        k, score = _find_anchor(self.canvas_gray, gray, self.probe, self.step_hint)
+        overlap: Optional[int] = None
+        if score <= _MATCH_OK and k >= 0:
+            overlap = self.canvas_gray.shape[0] - k      # 新帧顶部之前的行已经有了
+            step = frame.height - overlap
+            if step > 0:
+                self.step_hint = (
+                    step if self.step_hint is None
+                    else int(round(self.step_hint * 0.5 + step * 0.5))
+                )
+                self.last_step = step
+        if overlap is None:
+            # 没对上：按上一步的滚动量对齐（滚轮档位固定，相邻两帧的位移通常很接近）。
+            # 以前这里统一砍掉 15%，遇到一次位移较小就会整段重复——正是「长图里
+            # 出现重复内容」的来源。
+            overlap = frame.height - (self.step_hint or int(frame.height * 0.15))
+            self.last_step = None
+        overlap = max(0, min(overlap, frame.height))
+        if overlap >= frame.height - 2:
+            return overlap, self.last_step
+        add_rgb, add_gray = rgb[overlap:], gray[overlap:]
+        if add_rgb.shape[0] >= 2:
+            self.canvas_rgb = np.vstack([self.canvas_rgb, add_rgb])
+            self.canvas_gray = np.vstack([self.canvas_gray, add_gray])
+        return overlap, self.last_step
+
+    def image(self) -> Image.Image:
+        if self.canvas_rgb is None:
+            raise ValueError("没有可拼接的画面")
+        return Image.fromarray(self.canvas_rgb, "RGB")
+
+
 def stitch_scrolls(frames: List[Image.Image], probe: int = 90) -> Image.Image:
     """把按滚动顺序拍下的多帧拼成一张长图（对外保留，便于单测）。"""
     if not frames:
         raise ValueError("没有可拼接的画面")
-    canvas_rgb = np.asarray(frames[0].convert("RGB"))
-    canvas_gray = _gray(frames[0])
-    step_hint: Optional[int] = None
-    matched = 0            # 连续「对上了」的帧数，用来判断兜底值还可不可信
-    for frame in frames[1:]:
-        rgb = np.asarray(frame.convert("RGB"))
-        gray = _gray(frame)
-        k, score = _find_anchor(canvas_gray, gray, probe, step_hint)
-        if score <= _MATCH_OK and k >= 0:
-            overlap = canvas_gray.shape[0] - k      # 新帧顶部之前的行已经有了
-            step = frame.height - overlap
-            if step > 0:
-                step_hint = step if step_hint is None else int(round(step_hint * 0.5 + step * 0.5))
-            matched += 1
-        else:
-            # 没对上：按上一步的滚动量对齐（滚轮档位固定，相邻两帧的位移通常很接近）。
-            # 以前这里统一砍掉 15%，遇到一次位移较小就会整段重复——正是「长图里
-            # 出现重复内容」的来源。
-            if step_hint:
-                overlap = frame.height - step_hint
-            else:
-                overlap = int(frame.height * 0.15)
-            matched = 0
-        overlap = max(0, min(overlap, frame.height))
-        if overlap >= frame.height - 2:
-            continue
-        add_rgb, add_gray = rgb[overlap:], gray[overlap:]
-        if add_rgb.shape[0] < 2:
-            continue
-        canvas_rgb = np.vstack([canvas_rgb, add_rgb])
-        canvas_gray = np.vstack([canvas_gray, add_gray])
-    return Image.fromarray(canvas_rgb, "RGB")
+    stitcher = _Stitcher(probe)
+    for frame in frames:
+        stitcher.push(frame)
+    return stitcher.image()
 
 
 # ---------------------------------------------------------------- 浮标
@@ -343,7 +376,7 @@ class ScrollingCapture(QWidget):
         region: QRect,
         interval: float = 0.30,
         notches: int = 3,
-        max_frames: int = 80,
+        max_frames: int = 120,
         parent=None,
     ):
         super().__init__(parent)
@@ -411,42 +444,71 @@ class ScrollingCapture(QWidget):
         frames: List[Image.Image] = []
         grays: List[np.ndarray] = []
         width, height = self.region.width(), self.region.height()
-        x = self.region.x() + width // 2 + 40      # 避开滚动条
+        base_x = self.region.x() + width // 2 + 40      # 避开滚动条
+        x = base_x
         y = self.region.y() + height // 2
         moved = 0
+        # 长图行数上限按宽度算，保证内存不超过 ~200 MP（原来是死数 26000 行，
+        # 宽选区下长网页很容易先撞上限，看起来就是「没滚到底就停了」）
+        row_limit = max(12000, min(60000, 200_000_000 // max(1, width * 3)))
+        notches = abs(self.notches)
+        target_step = max(120, int(height * 0.55))   # 每帧希望滚过半屏左右，兼顾速度与重叠
+        stitcher = _Stitcher()
         try:
             focus_at(x, y)                          # 先让底下的窗口拿到焦点，滚轮才肯定生效
             time.sleep(0.35)
             first = grab_physical(self.region)
             frames.append(first)
             grays.append(_gray(first))
+            stitcher.push(first)
             self.progress.emit(1)
 
             stagnant = 0
+            nudges = 0                              # 没滚动时的「换个姿势再试」次数
             for _ in range(self.max_frames):
                 if self._stop.is_set():
                     break
-                scroll_at(x, y, -abs(self.notches))
+                scroll_at(x, y, -notches)
                 time.sleep(self.interval)
                 shot, gray = self._grab_settled()
                 if gray.shape != grays[-1].shape:
                     frames.append(shot)
                     grays.append(gray)
+                    stitcher.push(shot)
                     continue
                 diff = float(np.abs(gray.astype(np.int16) - grays[-1].astype(np.int16)).mean())
                 if diff < _STILL_EPS:
                     stagnant += 1
-                    if stagnant >= 2:                # 连拍两帧没动 = 到底了
-                        break
-                    continue
+                    nudges += 1
+                    # 一次没动不一定是到底了：光标可能正好压在带自己滚动条的代码块、
+                    # 内嵌 iframe 上，滚轮被它吃掉（GitHub 的 README 就是典型）。
+                    # 这时候换横向位置（避开左右内嵌区）、加大滚动量再试几次。
+                    if stagnant < _STAGNANT_LIMIT:
+                        if nudges % 3 == 1:
+                            x = base_x - width // 3
+                        elif nudges % 3 == 2:
+                            x = base_x + width // 3 - 60
+                        else:
+                            x = base_x
+                        notches = min(24, notches + 3)
+                        continue
+                    break                                # 换了几种姿势都没动 = 真到底了
                 stagnant = 0
+                nudges = 0
+                x = base_x
                 moved += 1
                 frames.append(shot)
                 grays.append(gray)
+                overlap, step = stitcher.push(shot)
+                # 按「量到的真实位移」调滚动量：一次滚太少（有些应用一档只有 60 px）
+                # 会让长页面耗尽帧数上限半途而废；滚太多则重叠不足、容易漏内容。
+                if step:
+                    ratio = target_step / max(1, step)
+                    notches = max(1, min(24, int(round(notches * ratio))))
                 self.status.emit(f"滚动截图中…　已拼 {len(frames)} 屏")
                 self.progress.emit(len(frames))
-                if sum(g.shape[0] for g in grays) > _MAX_CANVAS_ROWS:
-                    self.notice.emit("长图已达上限，先拼到这里")
+                if stitcher.rows > row_limit:
+                    self.notice.emit("长图已到长度上限，先拼到这里")
                     break
 
             if moved == 0:
@@ -459,7 +521,7 @@ class ScrollingCapture(QWidget):
             if len(frames) == 1:
                 self.finished.emit(frames[0])
             else:
-                self.finished.emit(stitch_scrolls(frames))
+                self.finished.emit(stitcher.image())
         except Exception as exc:  # noqa: BLE001
             self.failed.emit(str(exc))
         finally:
