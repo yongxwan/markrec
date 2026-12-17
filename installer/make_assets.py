@@ -126,7 +126,9 @@ def make_dialog() -> Path:
     draw.line([(band, 0), (band, h)], fill="#E1E7F0", width=s)
     draw_mark(draw, 40 * s, 40 * s, 72 * s)
     draw.text((40 * s, 130 * s), "MarkRec", font=font(19 * s, bold=True), fill=TEXT)
-    draw.text((40 * s, 160 * s), f"v{VERSION}", font=font(10 * s), fill="#8A8A94")
+    # 版本号不再画进位图：位图是构建时烘死的一次性资源，版本一升就变成「装的 0.3.12、
+    # 向导上写着 0.3.2」。现在这块留白，由 MarkRec.wxs 里的 VersionText 控件用
+    # {\MR_Version}v$(var.Version) 在运行时画，永远和 MSI 的 Package/@Version 一致。
     draw.text((40 * s, 256 * s), "录屏 · 标注 · 截屏", font=font(10 * s), fill=TEXT_SECONDARY)
     # 存 JPEG：Winodws Installer 的 Bitmap 控件一样吃 .jpg，而 3 倍尺寸的 BMP 进 cab
     # 压不干净（4 MB 未压缩只压到 ~3.5 MB），JPEG 只要一百多 KB，肉眼看不出差别。

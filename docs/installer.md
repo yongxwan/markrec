@@ -1,17 +1,17 @@
 # 打一个 MSI 安装包（含「创建桌面快捷方式」复选框）
 
-MarkRec 的 MSI 用 **WiX Toolset v5** 手写：向导是自己画的（5 个对话框，全中文），
+MarkRec 的 MSI 用 **WiX Toolset v5** 手写：向导是自己画的（9 个对话框，全中文，含已安装时的维护页），
 安装完成页带一个「创建桌面快捷方式」复选框，默认勾选。
 
 ```
 installer/
-├── MarkRec.wxs        # 主安装工程：目录、快捷方式、五个对话框、自定义动作
+├── MarkRec.wxs        # 主安装工程：目录、快捷方式、全部对话框、自定义动作
 ├── harvest.py         # 扫 dist\MarkRec 生成 AppFiles.wxs（代替 WiX v4 起移除的 heat）
-├── make_assets.py     # 生成 icon.ico 与向导背景 dialog.bmp（版本号自动取 __version__）
+├── make_assets.py     # 生成 icon.ico 与向导背景 dialog.jpg（位图里不画版本号，版本由 MSI 运行时绘制）
 ├── build-msi.ps1      # 一键构建：PyInstaller → harvest → wix build
 └── assets/
     ├── banner.bmp     # 1479×174（3 倍超采样，即 493×58 @3x）
-    └── dialog.bmp     # 1479×936（3 倍超采样，即 493×312 @3x）
+    └── dialog.jpg     # 1479×936（3 倍超采样，即 493×312 @3x）
 ```
 
 ## 构建
@@ -51,7 +51,8 @@ MSI 用 `MediaTemplate CompressionLevel="high"`（LZX:20）压 cab，比默认 M
 harvest 之前（否则清单里会残留已删文件导致 `wix build` 报 ICE30）。
 
 想改版本号：`-Version 0.3.2`，同时把 `markrec/__init__.py`、`pyproject.toml`、
-`MarkRec.wxs` 里的 `<?define Version?>` 一起改（位图上的版本号是构建时从 `__version__` 读的，不用手改）。
+`MarkRec.wxs` 里的 `<?define Version?>` 一起改。向导上的版本号由 MSI 运行时按
+`$(var.Version)` 画，位图里没有版本号，不会再出现「装的是新版、向导写着旧版」。
 
 不想装环境也可以：推到 GitHub 打 tag，`.github/workflows/build.yml` 的 `msi` job 会在
 `windows-latest` 上构建 MSI 并挂到 Release。
@@ -64,7 +65,9 @@ harvest 之前（否则清单里会残留已删文件导致 `wix build` 报 ICE3
 | 开始菜单 | 自动创建 `MarkRec` 目录与快捷方式，卸载时删除 |
 | 桌面快捷方式 | **安装完成页勾选才创建**，默认勾选；卸载时由 `RemoveFile` 清理 |
 | 升级 | `MajorUpgrade`：装新版本会自动卸旧版本；降级会被拒绝并提示 |
-| 修复/修改 | 已通过 `ARPNOREPAIR` / `ARPNOMODIFY` 关闭，避免误触 |
+| 已安装时再双击安装包 | 进维护页 `AlreadyInstalledDlg`：修复 / 卸载 / 取消，不再「窗口一闪而逝」 |
+| 修复/修改 | 修复可用（`ARPNOREPAIR` 已去掉，「应用和功能」里能点修复）；修改仍由 `ARPNOMODIFY` 关闭 |
+| 向导上的版本号 | 位图里不再烘版本号，`VersionText` 控件取 `$(var.Version)` 运行时绘制 |
 
 ## 向导有哪几页
 
@@ -74,11 +77,14 @@ harvest 之前（否则清单里会残留已删文件导致 `wix build` 报 ICE3
 | `InstallDirDlg` | 安装位置（`PathEdit` 绑 `WIXUI_INSTALLDIR`，可直接改路径） |
 | `ProgressDlg` | 无模式进度页，保留控件名 `ActionText` 自动显示当前步骤 |
 | `ExitDialog` | 完成页，含「创建桌面快捷方式」复选框 |
+| `AlreadyInstalledDlg` | 已安装时的维护页：修复（`REINSTALL=ALL`）/ 卸载（`REMOVE=ALL`）/ 取消 |
+| `MaintenanceExitDlg` | 维护结束页（修复或卸载后的「完成」） |
 | `CancelDlg` / `UserExit` / `FatalError` | 取消确认 / 用户取消 / 失败提示 |
 
-顺序由 `<InstallUISequence>` 的 `Show` 决定：`WelcomeDlg` → `ProgressDlg` → `ExecuteAction`，
-成功走 `ExitDialog`，取消走 `UserExit`，失败走 `FatalError`。`Show` 在 WiX v4+ 里要用
-`Condition` 属性写条件，不能写成元素内文本。
+顺序由 `<InstallUISequence>` 的 `Show` 决定：`WelcomeDlg`（首次安装）或
+`AlreadyInstalledDlg`（已安装且没有 `REINSTALL` / `REMOVE`）→ `ProgressDlg` → `ExecuteAction`，
+成功走 `ExitDialog` 或 `MaintenanceExitDlg`，取消走 `UserExit`，失败走 `FatalError`。
+`Show` 在 WiX v4+ 里要用 `Condition` 属性写条件，不能写成元素内文本。
 
 ## 完成页复选框是怎么实现的
 

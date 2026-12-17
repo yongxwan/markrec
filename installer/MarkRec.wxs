@@ -7,7 +7,7 @@
 
   单独编译（先跑 PyInstaller，再跑 python installer\harvest.py 生成 AppFiles.wxs（Source 路径相对仓库根，构建时需在仓库根执行））：
     wix build installer\MarkRec.wxs installer\AppFiles.wxs ^
-        -arch x64 -d Version=0.3.11 -o MarkRec-0.3.11-x64.msi
+        -arch x64 -d Version=0.3.12 -o MarkRec-0.3.12-x64.msi
 
   设计说明：
   - 向导是手写的（不用 WixUI 扩展）：v4 起内置对话框不能被同名覆盖，
@@ -19,7 +19,7 @@
     卸载时由 DesktopShortcutCleanup 组件里的 RemoveFile 清理。
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <?define Version = "0.3.11" ?>
+  <?define Version = "0.3.12" ?>
 
   <Package Name="MarkRec"
            Manufacturer="MarkRec Project"
@@ -40,7 +40,7 @@
     <Icon Id="MarkRecIcon" SourceFile="markrec/assets/icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="MarkRecIcon" />
     <Property Id="ARPNOMODIFY" Value="1" />
-    <Property Id="ARPNOREPAIR" Value="1" />
+    <!-- 不设 ARPNOREPAIR：允许「应用和功能」里点「修复」，走 AlreadyInstalledDlg 那套维护界面 -->
 
     <!-- 完成页复选框绑定的属性，默认勾选 -->
     <Property Id="CREATEDESKTOPSHORTCUT" Value="1" Secure="yes" />
@@ -113,6 +113,8 @@
       <TextStyle Id="MR_Title" FaceName="Microsoft YaHei UI" Size="15" Bold="yes" />
       <TextStyle Id="MR_Body" FaceName="Microsoft YaHei UI" Size="9" />
       <TextStyle Id="MR_Small" FaceName="Microsoft YaHei UI" Size="8" />
+      <!-- 品牌栏里的版本号：位图留白 + 这个样式在运行时画，永远等于 Package/@Version -->
+      <TextStyle Id="MR_Version" FaceName="Microsoft YaHei UI" Size="9" Red="138" Green="138" Blue="148" />
 
       <!-- 背景：493×312，与对话框 1:1，左侧是品牌条 -->
       <!-- 1. 欢迎 -->
@@ -122,6 +124,9 @@
 
         <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
                  Transparent="yes" NoPrefix="yes" Text="{\MR_Title}欢迎使用 MarkRec" />
+        <!-- 版本号：跟着 MSI 走的 $(var.Version)，升级版本时不用再重画位图 -->
+        <Control Id="VersionText" Type="Text" X="40" Y="158" Width="120" Height="14"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Version}v$(var.Version)" />
         <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="34"
                  Transparent="yes" NoPrefix="yes"
                  Text="一条悬浮工具条，录屏、截屏、长截图都在里面。" />
@@ -224,8 +229,62 @@
         </Control>
       </Dialog>
 
-      <!-- 5. 取消确认 -->
-      <Dialog Id="CancelDlg" Width="260" Height="90" Title="MarkRec 安装向导" NoMinimize="yes">
+      <!-- 5. 已安装：维护界面（修复 / 卸载）
+           没有这个分支时，重复双击安装包会走 Windows Installer 的维护模式，
+           而上面所有对话框的条件都是 NOT Installed，于是一个窗口都不弹 →
+           用户看到的就是「安装窗口一闪而逝」。 -->
+      <Dialog Id="AlreadyInstalledDlg" Width="493" Height="312" Title="MarkRec 已经安装" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}MarkRec 已经安装" />
+        <Control Id="VersionText" Type="Text" X="40" Y="158" Width="120" Height="14"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Version}v$(var.Version)" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="44"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="这台电脑上已经有 MarkRec 了。可以修复（文件缺失或被改动时用），也可以先卸载。" />
+        <Control Id="BodyText" Type="Text" X="200" Y="120" Width="270" Height="60"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="修复会重新写入程序文件，不会动你的录制和设置；卸载会移除程序，视频文件不受影响。" />
+
+        <Control Id="Repair" Type="PushButton" X="200" Y="282" Width="72" Height="20"
+                 Default="yes" Text="修复(&amp;R)">
+          <!-- 设 REINSTALL 后交给 InstallUISequence 里的 ProgressDlg 接管 -->
+          <Publish Property="REINSTALLMODE" Value="vomus" Order="1" />
+          <Publish Property="REINSTALL" Value="ALL" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
+        </Control>
+        <Control Id="Uninstall" Type="PushButton" X="278" Y="282" Width="72" Height="20" Text="卸载(&amp;U)">
+          <Publish Property="REMOVE" Value="ALL" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="416" Y="282" Width="57" Height="20"
+                 Cancel="yes" Text="取消">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- 6. 维护完成 -->
+      <Dialog Id="MaintenanceExitDlg" Width="493" Height="312" Title="MarkRec" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}操作完成" />
+        <Control Id="VersionText" Type="Text" X="40" Y="158" Width="120" Height="14"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Version}v$(var.Version)" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="44"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="修复或卸载已经结束。MarkRec 的安装状态可以在「设置 → 应用」里再确认。" />
+
+        <Control Id="Finish" Type="PushButton" X="344" Y="282" Width="66" Height="20"
+                 Default="yes" Cancel="yes" Text="完成">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- 7. 取消确认 -->      <Dialog Id="CancelDlg" Width="260" Height="90" Title="MarkRec 安装向导" NoMinimize="yes">
         <Control Id="Question" Type="Text" X="20" Y="18" Width="220" Height="30"
                  NoPrefix="yes" Text="确定要取消 MarkRec 的安装吗？" />
         <Control Id="Yes" Type="PushButton" X="120" Y="58" Width="60" Height="18" Default="yes" Text="是(&amp;Y)">
@@ -236,7 +295,7 @@
         </Control>
       </Dialog>
 
-      <!-- 6. 用户中途取消 -->
+      <!-- 8. 用户中途取消 -->
       <Dialog Id="UserExit" Width="493" Height="312" Title="MarkRec 安装已取消" NoMinimize="yes">
         <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
                  Text="MarkRecBackground" TabSkip="no" Sunken="no" />
@@ -251,7 +310,7 @@
         </Control>
       </Dialog>
 
-      <!-- 7. 安装失败 -->
+      <!-- 9. 安装失败 -->
       <Dialog Id="FatalError" Width="493" Height="312" Title="MarkRec 安装失败" NoMinimize="yes">
         <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
                  Text="MarkRecBackground" TabSkip="no" Sunken="no" />
@@ -270,13 +329,19 @@
       </Dialog>
     </UI>
 
-    <!-- 安装顺序：欢迎 → 进度 → 执行 → 完成页 -->
+    <!-- 安装顺序：欢迎 → 进度 → 执行 → 完成页
+         已安装时（维护模式：修复 / 卸载）走 AlreadyInstalledDlg，不再出现「窗口一闪就没了」。
+         用 REINSTALL / REMOVE 判条件，是为了让「应用和功能」里点「修复 / 卸载」时直接进进度页。 -->
     <InstallUISequence>
       <Show Dialog="WelcomeDlg" Before="ProgressDlg" Condition="NOT Installed" />
-      <Show Dialog="ProgressDlg" Before="ExecuteAction" Condition="NOT Installed" />
+      <Show Dialog="AlreadyInstalledDlg" Before="ProgressDlg"
+            Condition="Installed AND NOT REINSTALL AND NOT REMOVE~=&quot;ALL&quot;" />
+      <Show Dialog="ProgressDlg" Before="ExecuteAction"
+            Condition="NOT Installed OR REINSTALL OR REMOVE~=&quot;ALL&quot;" />
       <Show Dialog="ExitDialog" OnExit="success" Condition="NOT Installed" />
-      <Show Dialog="UserExit" OnExit="cancel" Condition="NOT Installed" />
-      <Show Dialog="FatalError" OnExit="error" Condition="NOT Installed" />
+      <Show Dialog="MaintenanceExitDlg" OnExit="success" Condition="Installed" />
+      <Show Dialog="UserExit" OnExit="cancel" Condition="1" />
+      <Show Dialog="FatalError" OnExit="error" Condition="1" />
     </InstallUISequence>
 
     <!-- 卸载时清掉桌面快捷方式（用户桌面 + 公共桌面都试一遍） -->
@@ -289,9 +354,12 @@
     </InstallExecuteSequence>
 
     <AdminUISequence>
-      <Show Dialog="WelcomeDlg" Before="ProgressDlg" Condition="1" />
+      <Show Dialog="WelcomeDlg" Before="ProgressDlg" Condition="NOT Installed" />
+      <Show Dialog="AlreadyInstalledDlg" Before="ProgressDlg"
+            Condition="Installed AND NOT REINSTALL AND NOT REMOVE~=&quot;ALL&quot;" />
       <Show Dialog="ProgressDlg" Before="ExecuteAction" Condition="1" />
-      <Show Dialog="ExitDialog" OnExit="success" Condition="1" />
+      <Show Dialog="ExitDialog" OnExit="success" Condition="NOT Installed" />
+      <Show Dialog="MaintenanceExitDlg" OnExit="success" Condition="Installed" />
       <Show Dialog="UserExit" OnExit="cancel" Condition="1" />
       <Show Dialog="FatalError" OnExit="error" Condition="1" />
     </AdminUISequence>

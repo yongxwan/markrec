@@ -13,7 +13,7 @@
         MarkRec-<版本>-x64.msi
 #>
 param(
-    [string]$Version = "0.3.11",
+    [string]$Version = "0.3.12",
     # 指定解释器（虚拟环境 / 多版本并存时用），默认走 PATH 里的 python
     [string]$Python = "python",
     [switch]$SkipDeps,
@@ -33,9 +33,9 @@ $env:PATH = "$env:USERPROFILE\.dotnet;$env:USERPROFILE\.dotnet\tools;$env:PATH"
 function Step($text) { Write-Host "`n=== $text ===" -ForegroundColor Cyan }
 
 Step "0/5 检查图标与向导位图"
-if (-not (Test-Path "markrec\assets\icon.ico")) {
-    & $Python installer\make_assets.py
-}
+# 每次都重出：位图（品牌栏、横幅）是烘死的资源，只在图标缺失时才生成的话，
+# 版本号/文案改了安装包还是老图。脚本很快（<1 秒）。
+& $Python installer\make_assets.py
 
 Step "1/5 安装 Python 依赖"
 if (-not $SkipDeps) {
@@ -144,10 +144,13 @@ if (-not (Test-Path "installer\AppFiles.wxs")) {
 
 Step "5/5 编译 MSI"
 $msi = "MarkRec-$Version-x64.msi"
+# 先删掉旧产物：wix build 失败时旧文件还在，后面的 Test-Path 会误报成功
+if (Test-Path $msi) { Remove-Item $msi -Force }
 wix build "installer\MarkRec.wxs" "installer\AppFiles.wxs" `
     -arch x64 `
     -d Version=$Version `
     -o $msi
+if ($LASTEXITCODE -ne 0) { throw "wix build 失败（exit $LASTEXITCODE），看上面的报错。" }
 
 if (Test-Path $msi) {
     $size = [math]::Round((Get-Item $msi).Length / 1MB, 1)

@@ -2,6 +2,20 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.12] - 2026-12-17
+
+### 修复
+- **安装向导左侧的版本号一直是老版本**：`v0.x.y` 是 `installer/make_assets.py` 直接画进 `dialog.jpg` 的，
+  而构建脚本只在图标缺失时才重跑这个脚本，所以位图里的版本号停在 0.3.2，装的是新版、向导写着旧版
+  - 位图不再画版本号，改由 `MarkRec.wxs` 里的 `VersionText` 控件取 `$(var.Version)` 在运行时绘制，
+    以后升版本不可能再对不上
+  - `build-msi.ps1` 每次构建都重出位图，顺带保证品牌栏文案跟代码同步
+- **装过之后再双击安装包，窗口一闪而逝**：`ProductCode` 相同的包再跑一次会进 Windows Installer 的维护模式，
+  而之前所有对话框的条件都是 `NOT Installed`，一条都没有触发，用户什么都看不到
+  - 新增 `AlreadyInstalledDlg`：「修复」或「卸载」，取消则什么都不做
+  - 维护流程补上进度页与完成页（`MaintenanceExitDlg`），并把 `UserExit` / `FatalError` 改成两种模式都显示
+  - 去掉 `ARPNOREPAIR`，现在也能在「设置 → 应用」里直接点「修复」
+
 ## [0.3.11] - 2026-12-17
 
 ### 优化
