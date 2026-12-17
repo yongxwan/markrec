@@ -7,7 +7,7 @@
 
   单独编译（先跑 PyInstaller，再跑 python installer\harvest.py 生成 AppFiles.wxs（Source 路径相对仓库根，构建时需在仓库根执行））：
     wix build installer\MarkRec.wxs installer\AppFiles.wxs ^
-        -arch x64 -d Version=0.3.14 -o MarkRec-0.3.14-x64.msi
+        -arch x64 -d Version=0.3.15 -o MarkRec-0.3.15-x64.msi
 
   设计说明：
   - 向导是手写的（不用 WixUI 扩展）：v4 起内置对话框不能被同名覆盖，
@@ -19,7 +19,7 @@
     卸载时由 DesktopShortcutCleanup 组件里的 RemoveFile 清理。
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <?define Version = "0.3.14" ?>
+  <?define Version = "0.3.15" ?>
 
   <Package Name="MarkRec"
            Manufacturer="MarkRec Project"
@@ -44,6 +44,8 @@
 
     <!-- 完成页复选框绑定的属性，默认勾选 -->
     <Property Id="CREATEDESKTOPSHORTCUT" Value="1" Secure="yes" />
+    <!-- 因为安装前会把正在运行的 MarkRec 关掉，装完默认帮用户重新拉起来 -->
+    <Property Id="LAUNCHAPP" Value="1" Secure="yes" />
     <!-- 安装目录：PathEdit 控件与 SetTargetPath 都用这个属性 -->
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" Secure="yes" />
     <Property Id="DefaultUIFont" Value="MR_Body" />
@@ -96,12 +98,30 @@
                   Return="ignore"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -c &quot;$w=New-Object -ComObject WScript.Shell;$d=$w.SpecialFolders('Desktop');$s=$w.CreateShortcut($d+'\MarkRec.lnk');$s.TargetPath='[INSTALLFOLDER]MarkRec.exe';$s.Save()&quot;" />
 
+    <!-- 安装/修复/卸载前先把正在运行的 MarkRec 关掉。
+         MarkRec 开机就驻留托盘，用户升级时几乎必然在运行，MarkRec.exe 和 _internal 下的
+         DLL 全被锁住 → InstallValidate 判定「文件正在使用」→ 需要弹 FilesInUse 对话框。
+         先让程序自己退，退不掉再强杀，绝大多数情况就不会走到那个分支。
+         跑在 ExecuteSequence（服务端、已提权）里，能杀掉用户会话里的进程。 -->
+    <CustomAction Id="CloseRunningApp"
+                  Directory="System64Folder"
+                  Execute="immediate"
+                  Return="ignore"
+                  ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -c &quot;Get-Process MarkRec -EA 0|%{$_.CloseMainWindow()};Start-Sleep -m 600;Get-Process MarkRec -EA 0|Stop-Process -Force&quot;" />
+
     <!-- 卸载时删快捷方式：这个跑在提权的服务端，用户桌面和公共桌面的都能删掉 -->
     <CustomAction Id="RemoveDesktopShortcut"
                   Directory="INSTALLFOLDER"
                   Execute="immediate"
                   Return="ignore"
                   ExeCommand="&quot;[System64Folder]WindowsPowerShell\v1.0\powershell.exe&quot; -c &quot;$w=New-Object -ComObject WScript.Shell;foreach($k in 'Desktop','AllUsersDesktop'){$p=$w.SpecialFolders($k)+'\MarkRec.lnk';if(Test-Path $p){Remove-Item $p -Force}}&quot;" />
+
+    <!-- 装完把 MarkRec 拉起来：Return="asyncNoWait"，否则 MSI 会一直等这个常驻程序退出 -->
+    <CustomAction Id="LaunchApp"
+                  Directory="INSTALLFOLDER"
+                  Execute="immediate"
+                  Return="asyncNoWait"
+                  ExeCommand="&quot;[INSTALLFOLDER]MarkRec.exe&quot;" />
 
     <!-- 向导背景图：显式放进 Binary 表，Bitmap 控件的 Text 直接引用 Binary 行名。
          不用 [WixUIBackgroundBmp] 那种属性写法——没有 WixUI 扩展时那个属性并不存在，
@@ -220,12 +240,17 @@
         <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="200" Y="150" Width="270" Height="18"
                  Text="创建桌面快捷方式(&amp;D)"
                  Property="CREATEDESKTOPSHORTCUT" CheckBoxValue="1" />
+        <Control Id="LaunchCheckBox" Type="CheckBox" X="200" Y="174" Width="270" Height="18"
+                 Text="立即运行 MarkRec(&amp;R)"
+                 Property="LAUNCHAPP" CheckBoxValue="1" />
 
         <Control Id="Finish" Type="PushButton" X="344" Y="282" Width="66" Height="20"
                  Default="yes" Cancel="yes" Text="完成">
           <Publish Event="DoAction" Value="CreateDesktopShortcut"
                    Condition="CREATEDESKTOPSHORTCUT=&quot;1&quot;" Order="1" />
-          <Publish Event="EndDialog" Value="Return" Order="2" />
+          <Publish Event="DoAction" Value="LaunchApp"
+                   Condition="LAUNCHAPP=&quot;1&quot;" Order="2" />
+          <Publish Event="EndDialog" Value="Return" Order="3" />
         </Control>
       </Dialog>
 
@@ -327,6 +352,89 @@
           <Publish Event="EndDialog" Value="Exit" />
         </Control>
       </Dialog>
+      <!-- 10. 文件被占用（MSI 内部按这个名字找对话框，缺了就会变成 2803：
+               "Dialog View did not find a record for the dialog"，
+               用户看到的就是那句没头没脑的「错误代码是 2803」。） -->
+      <Dialog Id="FilesInUse" Width="493" Height="312" Title="MarkRec 安装向导" NoMinimize="yes" KeepModeless="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}有程序正在使用这些文件" />
+        <Control Id="Description" Type="Text" X="200" Y="70" Width="270" Height="34"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="要替换的文件被占用了，最常见的原因是 MarkRec 还在后台运行。" />
+        <Control Id="BodyText" Type="Text" X="200" Y="118" Width="270" Height="80"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="{\MR_Small}请先退出 MarkRec（右下角托盘图标上右键 → 退出），然后点「重试」。实在退不掉，可以点「退出」，重启电脑后再装。" />
+
+        <Control Id="Retry" Type="PushButton" X="276" Y="282" Width="62" Height="20"
+                 Default="yes" Text="重试(&amp;R)">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="344" Y="282" Width="66" Height="20" Text="退出(&amp;X)">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <!-- 11. 执行阶段的报错框（MSI 内部名字固定叫 ErrorDlg，文案通过 [ErrorText] 传进来） -->
+      <Dialog Id="ErrorDlg" Width="493" Height="312" Title="MarkRec 安装向导" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}安装遇到问题" />
+        <Control Id="ErrorText" Type="Text" X="200" Y="74" Width="270" Height="120"
+                 Transparent="yes" NoPrefix="yes" Property="ErrorText" Text="{\MR_Small}[ErrorText]" />
+
+        <Control Id="Retry" Type="PushButton" X="276" Y="282" Width="62" Height="20"
+                 Default="yes" Text="重试(&amp;R)">
+          <Publish Event="EndDialog" Value="ErrorRetry" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="344" Y="282" Width="66" Height="20"
+                 Cancel="yes" Text="取消">
+          <Publish Event="EndDialog" Value="ErrorCancel" />
+        </Control>
+      </Dialog>
+
+      <!-- 12/13. 磁盘空间不足（两个内部名字：可回滚 / 不可回滚） -->
+      <Dialog Id="OutOfDiskSpace" Width="493" Height="312" Title="MarkRec 安装向导" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}磁盘空间不足" />
+        <Control Id="BodyText" Type="Text" X="200" Y="76" Width="270" Height="110"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="{\MR_Small}安装位置所在的磁盘空间不够了。清一点空间，或者在上一步把安装位置换到别的磁盘，然后点「重试」。" />
+
+        <Control Id="Retry" Type="PushButton" X="276" Y="282" Width="62" Height="20"
+                 Default="yes" Text="重试(&amp;R)">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="344" Y="282" Width="66" Height="20" Text="退出(&amp;X)">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="OutOfNoRbDiskSpace" Width="493" Height="312" Title="MarkRec 安装向导" NoMinimize="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="493" Height="312"
+                 Text="MarkRecBackground" TabSkip="no" Sunken="no" />
+
+        <Control Id="Title" Type="Text" X="200" Y="34" Width="270" Height="28"
+                 Transparent="yes" NoPrefix="yes" Text="{\MR_Title}磁盘空间不足" />
+        <Control Id="BodyText" Type="Text" X="200" Y="76" Width="270" Height="110"
+                 Transparent="yes" NoPrefix="yes"
+                 Text="{\MR_Small}磁盘空间不够，而且没有足够空间做回滚。腾出空间后点「重试」，或者点「退出」结束安装。" />
+
+        <Control Id="Retry" Type="PushButton" X="276" Y="282" Width="62" Height="20"
+                 Default="yes" Text="重试(&amp;R)">
+          <Publish Event="EndDialog" Value="Retry" />
+        </Control>
+        <Control Id="Exit" Type="PushButton" X="344" Y="282" Width="66" Height="20" Text="退出(&amp;X)">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
     </UI>
 
     <!-- 安装顺序：欢迎 → 进度 → 执行 → 完成页
@@ -349,6 +457,8 @@
          只能用 Type 51 在运行时把路径塞进去，ARP 在 InstallFinalize 时读它。 -->
     <CustomAction Id="SetARPInstallLocation" Property="ARPINSTALLLOCATION" Value="[INSTALLFOLDER]" />
     <InstallExecuteSequence>
+      <!-- 必须排在 InstallValidate 之前：文件占用是在那一步判定的 -->
+      <Custom Action="CloseRunningApp" Before="InstallValidate" Condition="1" />
       <Custom Action="SetARPInstallLocation" After="CostFinalize" Condition="NOT Installed" />
       <Custom Action="RemoveDesktopShortcut" Before="RemoveFiles" Condition="REMOVE~=&quot;ALL&quot;" />
     </InstallExecuteSequence>
