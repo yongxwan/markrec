@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QThread, QUrl, Signal
+from PySide6.QtCore import QPoint, QSize, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
@@ -37,6 +37,14 @@ SHOT_ACTIONS = [("editor", "进编辑器"), ("clipboard", "仅剪贴板"), ("fil
 # 线程不挂父对象：用户点完「检查更新」立刻关掉设置窗口时，让它在后台跑完自己退出，
 # 不能因为对话框析构而出现「QThread: Destroyed while thread is still running」。
 _RUNNING_WORKERS: set = set()
+
+
+class _ScrollBody(QWidget):
+    """滚动区里的内容容器：最小宽度报 0，让内容按可视宽度排版而不是被最长一行撑宽。"""
+
+    def minimumSizeHint(self):  # noqa: N802 - Qt 命名
+        hint = super().minimumSizeHint()
+        return QSize(0, hint.height())
 
 
 class _UpdateWorker(QThread):
@@ -106,7 +114,10 @@ class SettingsDialog(QDialog):
 
         # 卡片放进滚动区：设置项越来越多，1080p 的 125% 缩放下总高度会超过屏幕，
         # 之前会被窗口底边裁掉、点不到「保存」。这里让内容自己滚，底部按钮固定。
-        self.body = QWidget()
+        # 用 _ScrollBody 是因为普通 QWidget 的 minimumSizeHint 会被最长的那行字
+        # （保存路径）撑大，滚动区就按这个宽度排版，右边整片控件被裁掉——
+        # 让她报告 0 宽度，内容才会老老实实按可视宽度换行/裁切。
+        self.body = _ScrollBody()
         cards = QVBoxLayout(self.body)
         cards.setContentsMargins(0, 0, 6, 0)
         cards.setSpacing(10)
