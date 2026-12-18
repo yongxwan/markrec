@@ -2,6 +2,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.3.19] - 2026-12-19
+
+### 修复
+- **「检查更新」点第二次没反应**：后台线程跑完用 `deleteLater` 回收了，`self._worker`
+  还留着旧引用，下一次点按钮 `isRunning()` 直接抛
+  `RuntimeError: Internal C++ object already deleted`，槽函数当场中断、界面一点都不动。
+  现在线程结束后主动把引用置空，并在访问前兜住 `RuntimeError`。连点两次实测正常。
+- **检查更新的反馈看不清**：成功显示绿色、失败显示红色（原来都是一样的灰底小字），
+  失败时还会把「打开发布页」按钮亮出来，至少留一条手动查看的路。
+
+### 新增
+- **`MarkRec.exe --check-update`**：不开界面，只跑一次更新检查，结果写到
+  `%LOCALAPPDATA%\MarkRec\update-check.txt`（含时间、当前版本、走的哪条链路、
+  最新版本、发布页、失败原因）。以后再遇到"点了没反应"，跑这个命令把文件发来就能定位。
+- 更新检查加了兜底链路：API（`api.github.com`）不通时，改从
+  `github.com/.../releases/latest` 的跳转地址里读版本号——有些网络挡 API 但网页能开。
+
 ## [0.3.18] - 2026-12-19
 
 ### 修复

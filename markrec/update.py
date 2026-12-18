@@ -41,8 +41,23 @@ def is_newer(latest: str, current: str | None = None) -> bool:
     return _version_tuple(latest) > _version_tuple(current or __version__)
 
 
-def check(timeout: float = 8.0) -> dict:
-    """查最新 Release。失败抛 UpdateError（消息是给用户看的中文）。"""
+def check(timeout: float = 6.0) -> dict:
+    """查最新 Release。失败抛 UpdateError（消息是给用户看的中文）。
+
+    先打 API；API 被挡（公司代理、运营商、GitHub 限流）时退一步用
+    `releases/latest` 的跳转地址猜版本号——那条链路走的是网页域名，
+    有时候 API 不通而网页通。
+    """
+    try:
+        return _check_api(timeout)
+    except UpdateError as first:
+        try:
+            return _check_page(timeout)
+        except UpdateError:
+            raise first from None
+
+
+def _check_api(timeout: float) -> dict:
     request = urllib.request.Request(
         LATEST_API,
         headers={
@@ -89,4 +104,35 @@ def check(timeout: float = 8.0) -> dict:
         "published": str(payload.get("published_at") or ""),
         "newer": is_newer(tag),
         "assets": assets,
+        "source": "api",
     }
+
+
+def _check_page(timeout: float) -> dict:
+    """兜底：`/releases/latest` 会 302 到 `/releases/tag/vX.Y.Z`，从最终地址读版本号。"""
+    request = urllib.request.Request(
+        RELEASES_PAGE,
+        headers={"User-Agent": f"MarkRec/{__version__}"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            final_url = response.geturl()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise UpdateError(f"连不上 GitHub（{exc}），检查网络或代理后重试。") from exc
+
+    match = re.search(r"/tag/([^/?#]+)", final_url or "")
+    if not match:
+        raise UpdateError("没识别到最新版本号，稍后再试。")
+    tag = match.group(1)
+    return {
+        "current": __version__,
+        "latest": tag.lstrip("vV"),
+        "tag": tag,
+        "page": final_url,
+        "notes": "",
+        "published": "",
+        "newer": is_newer(tag),
+        "assets": [],
+        "source": "page",
+    }
+

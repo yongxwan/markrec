@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import os
 import sys
+import time
+import traceback
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
@@ -110,7 +112,48 @@ def _selftest(toolbar) -> None:
     QTimer.singleShot(4200, stop)
 
 
+def _check_update_cli() -> int:
+    """`MarkRec.exe --check-update`：不开界面，只跑一次更新检查，结果写进日志目录。
+
+    排查用的口子：用户说「点了没反应」时，让他在命令行跑这个，
+    把 `%LOCALAPPDATA%\\MarkRec\\update-check.txt` 发过来就知道是网络、代理还是程序的问题。
+    """
+    from . import __version__
+    from ._crash import log, log_dir
+    from .update import UpdateError, check
+
+    path = log_dir() / "update-check.txt"
+    lines = [f"时间 {time.strftime('%Y-%m-%d %H:%M:%S')}", f"当前版本 {__version__}"]
+    try:
+        info = check()
+        lines += [
+            "结果 成功",
+            f"来源 {info.get('source')}",
+            f"最新版本 {info.get('latest')}",
+            f"有新版本 {info.get('newer')}",
+            f"发布页 {info.get('page')}",
+            "发布包 " + ", ".join(a.get("name", "") for a in info.get("assets") or []),
+        ]
+        code = 0
+    except UpdateError as exc:
+        lines += ["结果 失败", f"原因 {exc}"]
+        code = 1
+    except Exception as exc:  # noqa: BLE001 - 排查口，什么异常都要落盘
+        lines += ["结果 异常", f"原因 {type(exc).__name__}: {exc}", traceback.format_exc()]
+        code = 2
+    try:
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except Exception:
+        pass
+    for line in lines:
+        log(f"check-update {line}")
+    return code
+
+
 def main() -> int:
+    if "--check-update" in sys.argv:
+        return _check_update_cli()
+
     from ._crash import install as _install_crash_log
 
     _install_crash_log()

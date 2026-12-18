@@ -349,11 +349,20 @@ class SettingsDialog(QDialog):
 
     # ------------------------------------------------------------ 检查更新
     def _check_update(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
+        # 上一轮的线程对象可能已经被 deleteLater 回收，isRunning() 会抛
+        # RuntimeError（Internal C++ object already deleted）——这里必须吞掉，
+        # 否则第二次点「检查更新」就静悄悄什么都不发生（0.3.17/0.3.18 的毛病）。
+        running = False
+        if self._worker is not None:
+            try:
+                running = self._worker.isRunning()
+            except RuntimeError:
+                self._worker = None
+        if running:
             return
         self.check_btn.setEnabled(False)
         self.check_btn.setText("检查中…")
-        self.update_status.setText("正在查询 GitHub Releases…")
+        self._set_status("正在查询 GitHub Releases…", None)
         self.open_btn.hide()
         worker = _UpdateWorker()
         _RUNNING_WORKERS.add(worker)
@@ -361,9 +370,23 @@ class SettingsDialog(QDialog):
         worker.failed.connect(self._on_update_failed)
         worker.done.connect(lambda *_: _RUNNING_WORKERS.discard(worker))
         worker.failed.connect(lambda *_: _RUNNING_WORKERS.discard(worker))
-        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_worker_finished)
         self._worker = worker
         worker.start()
+
+    def _on_worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is self._worker:
+            self._worker = None
+        if worker is not None:
+            worker.deleteLater()
+
+    def _set_status(self, text: str, tone: str | None) -> None:
+        """tone: None 正常灰、ok 绿、err 红。"""
+        colors = {"ok": theme.OK_GREEN, "err": theme.DANGER}
+        color = colors.get(tone or "")
+        self.update_status.setStyleSheet(f"color: {color};" if color else "")
+        self.update_status.setText(text)
 
     def _reset_check_btn(self) -> None:
         self.check_btn.setEnabled(True)
@@ -376,19 +399,21 @@ class SettingsDialog(QDialog):
             self._release_page = page
         if info.get("newer"):
             names = "、".join(a["name"] for a in info.get("assets") or [] if a.get("name"))
-            self.update_status.setText(f"有新版本 v{info.get('latest')}")
+            self._set_status(f"有新版本 v{info.get('latest')}", "ok")
             self.update_status.setToolTip(
                 f"当前 v{__version__}，最新 v{info.get('latest')}" + (f"\n发布包：{names}" if names else "")
             )
             self.open_btn.show()
         else:
-            self.update_status.setText(f"已是最新版本 v{__version__}")
+            self._set_status(f"已是最新版本 v{__version__}", "ok")
             self.update_status.setToolTip("")
 
     def _on_update_failed(self, message: str) -> None:
         self._reset_check_btn()
-        self.update_status.setText(message)
-        self.open_btn.hide()
+        self._set_status(message, "err")
+        self.update_status.setToolTip("也可以点右侧「打开发布页」手动查看有没有新版。")
+        # 查不动也留一条手动路径：GitHub 打不开时至少用户知道去哪看
+        self.open_btn.show()
 
     def _open_release(self) -> None:
         QDesktopServices.openUrl(QUrl(self._release_page or RELEASES_PAGE))
