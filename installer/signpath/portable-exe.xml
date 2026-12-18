@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SignPath 的产物结构声明：免安装版（portable-exe）。
+
+    CI 里 upload-artifact 会把 MarkRec-Portable-<版本>-x64.exe 打成 zip，
+    所以根元素是 <zip-file>；zip 里只有一个 PE 文件，用通配符匹配版本号。
+    在 SignPath 后台的项目里新建 artifact configuration，slug 填 portable-exe，
+    内容粘这份 XML（或者直接上传一份产物让它自动生成再对照修改）。
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <pe-file path="MarkRec-Portable-*.exe">
+      <authenticode-sign />
+    </pe-file>
+  </zip-file>
+</artifact-configuration>

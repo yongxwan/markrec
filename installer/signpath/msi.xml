@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    SignPath 的产物结构声明：安装版（msi）。
+
+    先只签 MSI 这个外壳就够用了：Windows 弹「未知发布者」看的是外壳签名，
+    SmartScreen 累积的也是外壳的声誉。以后想把 MSI 里的 MarkRec.exe 和各 DLL
+    也一起签（"深度签名"），在 SignPath 后台上传一份 MSI 样本让它自动生成
+    带目录结构的配置，再把文件清单换成通配符即可，不必手写 170 多个文件。
+-->
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <zip-file>
+    <msi-file path="MarkRec-*.msi">
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>
