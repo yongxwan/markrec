@@ -8,7 +8,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QPoint, Qt, QThread, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -26,8 +28,28 @@ from .config import save_settings
 from .devices import list_microphones
 from .ffmpeg_utils import find_ffmpeg, open_in_explorer
 from .ui.widgets import Card, ComboBox, SegmentedControl, ToggleSwitch, hrow, label
+from .update import RELEASES_PAGE, UpdateError
+from .update import check as check_update
 
 SHOT_ACTIONS = [("editor", "进编辑器"), ("clipboard", "仅剪贴板"), ("file", "直接存文件")]
+
+# 查更新是阻塞 IO（最坏要等 8 秒超时），必须放到后台线程。
+# 线程不挂父对象：用户点完「检查更新」立刻关掉设置窗口时，让它在后台跑完自己退出，
+# 不能因为对话框析构而出现「QThread: Destroyed while thread is still running」。
+_RUNNING_WORKERS: set = set()
+
+
+class _UpdateWorker(QThread):
+    done = Signal(object)
+    failed = Signal(str)
+
+    def run(self) -> None:  # noqa: D102 - 线程体
+        try:
+            self.done.emit(check_update())
+        except UpdateError as exc:
+            self.failed.emit(str(exc))
+        except Exception as exc:  # noqa: BLE001 - 兜底，绝不让线程把异常抛到 Qt 里
+            self.failed.emit(f"检查更新失败：{exc}")
 
 
 class SettingsDialog(QDialog):
@@ -40,6 +62,10 @@ class SettingsDialog(QDialog):
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setFixedWidth(500)
         self._drag: QPoint | None = None
+        self._worker: QThread | None = None
+        self._release_page = RELEASES_PAGE
+        self._limit = 900
+        self._fitted = False
         self.mics = list_microphones()
         self._out_dir = Path(self.settings.get("output_dir") or Path.home())
         self._build()
@@ -78,10 +104,48 @@ class SettingsDialog(QDialog):
         header.addWidget(close_btn)
         column.addLayout(header)
 
-        column.addWidget(self._card_record())
-        column.addWidget(self._card_shot())
-        column.addWidget(self._card_output())
+        # 卡片放进滚动区：设置项越来越多，1080p 的 125% 缩放下总高度会超过屏幕，
+        # 之前会被窗口底边裁掉、点不到「保存」。这里让内容自己滚，底部按钮固定。
+        self.body = QWidget()
+        cards = QVBoxLayout(self.body)
+        cards.setContentsMargins(0, 0, 6, 0)
+        cards.setSpacing(10)
+        cards.addWidget(self._card_record())
+        cards.addWidget(self._card_shot())
+        cards.addWidget(self._card_output())
+        cards.addWidget(self._card_about())
+        cards.addStretch(1)
+
+        self.scroll = QScrollArea()
+        self.scroll.setObjectName("SettingsScroll")
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.body)
+        column.addWidget(self.scroll, 1)
+
         column.addWidget(self._footer())
+        self._fit_height()
+
+    def _fit_height(self) -> None:
+        """先把滚动区的上限放开到内容高度，窗口整体高度再按屏幕封顶。"""
+        self._limit = 900
+        screen = self.screen() or QGuiApplication.primaryScreen()
+        if screen is not None:
+            self._limit = max(460, screen.availableGeometry().height() - 48)
+        self.scroll.setMaximumHeight(self.body.sizeHint().height())
+        self.setMaximumHeight(self._limit)
+
+    def showEvent(self, event) -> None:  # noqa: ANN001 - Qt 事件
+        super().showEvent(event)
+        if self._fitted:
+            return
+        self._fitted = True
+        # 此刻布局已经算过一次：窗口高度 - 滚动区高度 = 标题栏 + 底部按钮 + 边距
+        chrome = max(0, self.height() - self.scroll.height())
+        want = min(self.body.sizeHint().height(), max(120, self._limit - chrome))
+        self.scroll.setMinimumHeight(want)
+        self.resize(self.width(), min(chrome + want, self._limit))
 
     def _card_record(self) -> Card:
         card = Card("录制")
@@ -183,6 +247,29 @@ class SettingsDialog(QDialog):
         )
         return card
 
+    def _card_about(self) -> Card:
+        card = Card("关于与更新")
+        self.update_status = label(f"当前版本 v{__version__}", "Hint", wrap=True)
+        self.check_btn = QPushButton("检查更新")
+        self.check_btn.setObjectName("Mini")
+        self.check_btn.setCursor(Qt.PointingHandCursor)
+        self.check_btn.clicked.connect(self._check_update)
+        self.open_btn = QPushButton("打开发布页")
+        self.open_btn.setObjectName("Mini")
+        self.open_btn.setCursor(Qt.PointingHandCursor)
+        self.open_btn.clicked.connect(self._open_release)
+        self.open_btn.hide()
+        card.body.addWidget(hrow(self.update_status, "stretch", self.check_btn, self.open_btn))
+        card.body.addWidget(
+            label(
+                "只有点「检查更新」时才访问 GitHub，平时完全不联网；"
+                "查到新版本只给链接，不会自动下载或安装。",
+                "Hint",
+                wrap=True,
+            )
+        )
+        return card
+
     def _footer(self) -> QWidget:
         box = QWidget()
         row = QHBoxLayout(box)
@@ -248,6 +335,52 @@ class SettingsDialog(QDialog):
         save_settings(self.settings)
         self.applied.emit()
         self.accept()
+
+    # ------------------------------------------------------------ 检查更新
+    def _check_update(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        self.check_btn.setEnabled(False)
+        self.check_btn.setText("检查中…")
+        self.update_status.setText("正在查询 GitHub Releases…")
+        self.open_btn.hide()
+        worker = _UpdateWorker()
+        _RUNNING_WORKERS.add(worker)
+        worker.done.connect(self._on_update_done)
+        worker.failed.connect(self._on_update_failed)
+        worker.done.connect(lambda *_: _RUNNING_WORKERS.discard(worker))
+        worker.failed.connect(lambda *_: _RUNNING_WORKERS.discard(worker))
+        worker.finished.connect(worker.deleteLater)
+        self._worker = worker
+        worker.start()
+
+    def _reset_check_btn(self) -> None:
+        self.check_btn.setEnabled(True)
+        self.check_btn.setText("检查更新")
+
+    def _on_update_done(self, info: dict) -> None:
+        self._reset_check_btn()
+        page = str(info.get("page") or "")
+        if page:
+            self._release_page = page
+        if info.get("newer"):
+            names = "、".join(a["name"] for a in info.get("assets") or [] if a.get("name"))
+            self.update_status.setText(f"有新版本 v{info.get('latest')}")
+            self.update_status.setToolTip(
+                f"当前 v{__version__}，最新 v{info.get('latest')}" + (f"\n发布包：{names}" if names else "")
+            )
+            self.open_btn.show()
+        else:
+            self.update_status.setText(f"已是最新版本 v{__version__}")
+            self.update_status.setToolTip("")
+
+    def _on_update_failed(self, message: str) -> None:
+        self._reset_check_btn()
+        self.update_status.setText(message)
+        self.open_btn.hide()
+
+    def _open_release(self) -> None:
+        QDesktopServices.openUrl(QUrl(self._release_page or RELEASES_PAGE))
 
     # ------------------------------------------------------------ 拖动
     def mousePressEvent(self, event) -> None:  # noqa: ANN001

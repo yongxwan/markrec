@@ -93,6 +93,23 @@ def qss() -> str:
     QPushButton#WinBtn:pressed {{ background: {PRESSED}; }}
     QPushButton#CloseBtn:hover {{ background: {DANGER}; color: #FFFFFF; }}
 
+    /* ---------- 滚动区（设置窗口） ---------- */
+    QScrollArea#SettingsScroll {{ background: transparent; border: none; }}
+    QScrollArea#SettingsScroll > QWidget > QWidget {{ background: transparent; }}
+    QScrollBar:vertical {{
+        background: transparent;
+        width: 8px;
+        margin: 0;
+    }}
+    QScrollBar::handle:vertical {{
+        background: rgba(0, 0, 0, 46);
+        border-radius: 4px;
+        min-height: 30px;
+    }}
+    QScrollBar::handle:vertical:hover {{ background: rgba(0, 0, 0, 78); }}
+    QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+    QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {{ background: transparent; }}
+
     /* ---------- 卡片 ---------- */
     QFrame#Card {{
         background: {SURFACE};

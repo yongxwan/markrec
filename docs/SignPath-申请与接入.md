@@ -34,9 +34,13 @@ MarkRec 是 MIT 开源项目，符合 [SignPath Foundation](https://signpath.org
 > **Distribution form:** two artifacts, both built by our GitHub Actions workflow from the
 > public repository — an MSI installer (WiX) and a portable single-file EXE (PyInstaller).
 >
-> **Data collection:** none. The application does not collect telemetry, does not contact
-> any server, and stores recordings/screenshots only in a local folder chosen by the user.
-> There is no account, no license check, and no auto-update channel.
+> **Data collection:** none. There is no telemetry, no analytics, no account and no
+> auto-update channel. The only network access is a read-only request to
+> `https://api.github.com/repos/yongxwan/markrec/releases/latest`, sent **only** when the
+> user explicitly clicks "Check for updates" in the settings window, in order to display
+> the latest version number and open the release page in the browser. Nothing is
+> downloaded or installed automatically, no user or machine identifier is transmitted,
+> and the application is fully offline at all other times.
 >
 > **System changes:** the MSI installs to `C:\Program Files\MarkRec`, creates a Start Menu
 > shortcut and an optional desktop shortcut, and registers an uninstaller in
@@ -47,7 +51,7 @@ MarkRec 是 MIT 开源项目，符合 [SignPath Foundation](https://signpath.org
 > `msiexec /x` with the product code; no leftovers in the registry or ProgramData.
 >
 > **Not a hacking tool:** it contains no vulnerability scanners, no privilege escalation,
-> no anti-forensics, and no network functionality at all.
+> no anti-forensics, and no background networking (see the update-check note above).
 >
 > **Build pipeline:** every release is built by GitHub Actions on `windows-latest`
 > (`.github/workflows/build.yml`), and signing will be integrated through the official
