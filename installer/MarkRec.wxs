@@ -7,7 +7,7 @@
 
   单独编译（先跑 PyInstaller，再跑 python installer\harvest.py 生成 AppFiles.wxs（Source 路径相对仓库根，构建时需在仓库根执行））：
     wix build installer\MarkRec.wxs installer\AppFiles.wxs ^
-        -arch x64 -d Version=0.3.15 -o MarkRec-0.3.15-x64.msi
+        -arch x64 -d Version=0.3.16 -o MarkRec-0.3.16-x64.msi
 
   设计说明：
   - 向导是手写的（不用 WixUI 扩展）：v4 起内置对话框不能被同名覆盖，
@@ -19,7 +19,7 @@
     卸载时由 DesktopShortcutCleanup 组件里的 RemoveFile 清理。
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <?define Version = "0.3.15" ?>
+  <?define Version = "0.3.16" ?>
 
   <Package Name="MarkRec"
            Manufacturer="MarkRec Project"

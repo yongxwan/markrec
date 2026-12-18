@@ -30,11 +30,13 @@ from ..hotkeys import install_key, uninstall_key
 from ..shot import grab_physical
 from ..win32 import exclude_from_capture, focus_at, scroll_at
 
-_MATCH_OK = 0.01         # 重叠区「不对行占比」中位数 ≤ 1% 认为对上了（错 1 px 就 ≥ 40%）
-_MATCH_FAIL = 0.05       # ≥ 5% 认为彻底没对上
+_MATCH_OK = 0.02         # 「中位数误差 + 明显错行占比」≤ 2% 才算对上
+_MATCH_FAIL = 0.06       # ≥ 6% 认为彻底没对上
 _STILL_EPS = 0.8         # 相邻两帧差异小于它就算「没动」
 _STAGNANT_LIMIT = 6      # 连续几次「没动」才算真到底（中间会换位置、加滚动量再试）
 _MAX_CANVAS_ROWS = 26000  # 长图上限（老常量，运行时按宽度重新算）
+_BAND_ROWS = 340         # 精确比对单段最多取多少行
+_COARSE_BAND = 240       # 粗扫比对帧顶多少行
 
 
 # ---------------------------------------------------------------- 匹配
@@ -44,126 +46,212 @@ def _gray(image: Image.Image) -> np.ndarray:
 
 def _row_frac(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     """逐行统计「差得明显」的像素占比。"""
-    return (np.abs(left.astype(np.int16) - right.astype(np.int16)) > 32).mean(axis=1)
+    return (np.abs(left.astype(np.int16) - right.astype(np.int16)) > 24).mean(axis=1)
 
 
-def _score(canvas: np.ndarray, k: int, frame: np.ndarray, row_step: int = 1, col_step: int = 2):
-    """候选位移 k 的误差：只看「有内容」的行，返回 (误差, 参与比对的行数)。
+def _content_rows(right: np.ndarray) -> np.ndarray:
+    """哪些行「有内容」（有墨迹，或者和上一行有明显梯度）。
 
-    为什么要按内容加权：空白带、纯色分隔条这类行在任何位移上都完全一样，
-    拿它们算误差会让一堆错误位移都拿到 0 分（真实故障：正文中间一段空白之后
-    整段侧栏被重复拼进来）。所以每行先算一个「信息量」（非白像素占比、与上一行
-    的梯度），只有信息量够的行才进入统计，条数太少就判定这处不可信。
+    空白带、纯色分隔条这类行在任何位移下都长得一样，参与统计只会把错误位移的
+    分数拉低（真实故障：正文中间一段空白之后整段侧栏被重复拼进来）。
     """
-    rows = min(canvas.shape[0] - k, frame.shape[0])
-    if rows < 48:
-        return 1.0, 0
-    left = canvas[k : k + rows, ::col_step].astype(np.int16)
-    right = frame[:rows:row_step, ::col_step].astype(np.int16)
-    if row_step != 1:
-        left = left[::row_step]
-    if left.shape != right.shape:
-        return 1.0, 0
-
-    mism = (np.abs(left - right) > 24).mean(axis=1)
     ink = (right < 205).mean(axis=1)
     edge = np.zeros_like(ink)
     if right.shape[0] > 1:
         edge[1:] = (np.abs(np.diff(right, axis=0)) > 24).mean(axis=1)
-    weight = np.maximum(ink, edge)
-    mask = weight > 0.008
-    used = int(mask.sum())
-    if used < 16:
-        return 1.0, used
-    return float(np.median(mism[mask])), used
+    return np.maximum(ink, edge) > 0.008
 
 
-def _coarse_score(
+def _band_error(
     canvas: np.ndarray,
     k: int,
     frame: np.ndarray,
-    pool: int = 4,
-    col_step: int = 6,
-    band: int = 220,
-) -> float:
-    """粗扫用的模糊误差：纵向按 pool 行取平均后再比，只比帧顶 band 行。
+    r0: int,
+    rows: int,
+    ignore: Optional[np.ndarray] = None,
+) -> Tuple[float, float, int]:
+    """把 canvas[k+r0:] 和 frame[r0:] 比一段，返回 (逐行误差中位数, 明显错行占比, 行数)。
 
-    为什么必须模糊：逐像素比对对位移极其敏感（差 1 px 就能让文字行全错），
-    所以在「每隔 3 行取 1 行」的粗扫网格上，真实位移恰好落在网格之间时会被判成
-    0.22 的高误差，粗扫直接把正确位置筛掉——这正是长图「整段重复 / 少一截」的根因。
-    纵向平均后 1~2 px 的偏差只造成很小的影响，正确位置在粗扫阶段就能浮出来。
+    为什么要两个数：只看中位数会被大片空白行拉低；只看均值又会被几行闪烁光标
+    抬上去。错开几像素时，中位数也许还很低，但「错得明显的行占比」会直接跳到
+    几十个百分点——接缝处一行字被横着切成两半，就是只看中位数漏掉的。
     """
-    rows = min(canvas.shape[0] - k, frame.shape[0], band)
-    rows -= rows % pool
-    if rows < pool * 10:
-        return 1.0
-    left = canvas[k : k + rows, ::col_step].astype(np.float32)
-    right = frame[:rows, ::col_step].astype(np.float32)
-    left = left.reshape(rows // pool, pool, -1).mean(axis=1)
-    right = right.reshape(rows // pool, pool, -1).mean(axis=1)
+    avail = min(frame.shape[0] - r0, canvas.shape[0] - k - r0)
+    n = min(rows, avail)
+    if n < 24:
+        return 1.0, 1.0, 0
+    step = 2 if frame.shape[1] >= 1200 else 1     # 宽图抽一列，省一半时间，判据不变
+    left = canvas[k + r0:k + r0 + n, ::step].astype(np.int16)
+    right = frame[r0:r0 + n, ::step].astype(np.int16)
+    mism = (np.abs(left - right) > 20).mean(axis=1)
+    mask = _content_rows(right)
+    if ignore is not None:
+        mask &= ~ignore[r0:r0 + n]
+    used = int(mask.sum())
+    if used < 12:
+        return 1.0, 1.0, used
+    sel = mism[mask]
+    return float(np.median(sel)), float((sel > 0.08).mean()), used
 
+
+def _verify(
+    canvas: np.ndarray, k: int, frame: np.ndarray, ignore: Optional[np.ndarray] = None
+) -> float:
+    """候选位移 k 的最终评分：帧首段和帧中段都要对得上，取最差的一段。
+
+    只比帧顶几十行会被周期性排版骗（清单、表格、重复条款）；比整帧又太慢。
+    取两段：顶部（决定接缝位置）和中段（隔开几百行再验一次），两段都得对。
+    """
+    h = frame.shape[0]
+    bands = [(0, min(_BAND_ROWS, h))]
+    mid = int(h * 0.45)
+    if mid + 160 < h:
+        bands.append((mid, min(_BAND_ROWS, h - mid)))
+    score, seen = 0.0, False
+    for r0, rows in bands:
+        med, bad, used = _band_error(canvas, k, frame, r0, rows, ignore)
+        if used < 12:
+            continue
+        seen = True
+        score = max(score, med + bad)
+    return score if seen else 1.0
+
+
+def _pooled(gray: np.ndarray, pool: int = 4, col_step: int = 4) -> np.ndarray:
+    """纵向按 pool 行取均值、横向抽样，压缩成「模糊版」图像。"""
+    rows = gray.shape[0] // pool * pool
+    small = gray[:rows, ::col_step].astype(np.float32)
+    return small.reshape(rows // pool, pool, -1).mean(axis=1)
+
+
+def _pooled_phases(gray: np.ndarray, pool: int = 4, col_step: int = 4) -> List[np.ndarray]:
+    """同一张图按 4 个「相位」各压一次。
+
+    压缩是按 4 行一组求平均，如果只用从第 0 行开始的这一份，那么真实位移不是 4 的
+    倍数时，比对永远差 1~3 行，误差被抬高，粗筛就会把正确答案筛掉（真实故障：
+    每个接缝都差半行字）。四个相位各存一份，任何位移都能找到严格对齐的那一份。
+    """
+    return [_pooled(gray[p:], pool, col_step) for p in range(pool)]
+
+
+def _pool_score(
+    canvas_p: np.ndarray,
+    ki: int,
+    frame_p: np.ndarray,
+    band: int,
+    ignore_p: Optional[np.ndarray] = None,
+) -> float:
+    """模糊版图像上的误差，只比帧顶 band 个「压缩行」。"""
+    rows = min(canvas_p.shape[0] - ki, frame_p.shape[0], band)
+    if rows < 8:
+        return 1.0
+    left = canvas_p[ki:ki + rows]
+    right = frame_p[:rows]
     mism = (np.abs(left - right) > 14).mean(axis=1)
     ink = (right < 210).mean(axis=1)
     edge = np.zeros_like(ink)
-    if right.shape[0] > 1:
+    if rows > 1:
         edge[1:] = (np.abs(np.diff(right, axis=0)) > 14).mean(axis=1)
     mask = np.maximum(ink, edge) > 0.008
-    if int(mask.sum()) < 6:
+    if ignore_p is not None:
+        mask &= ~ignore_p[:rows]
+    if int(mask.sum()) < 4:
         return 1.0
     return float(np.median(mism[mask]))
 
 
-def _scan(canvas: np.ndarray, frame: np.ndarray, low: int, high: int) -> List[Tuple[float, int]]:
-    """在 [low, high] 里挑候选位移：模糊粗扫筛选，再逐像素细化，返回 [(误差, k), ...]。
+def _clusters(scored: List[Tuple[float, int]], gap: int, limit: int) -> List[Tuple[float, int]]:
+    """把粗筛出来的位移按「相距 gap 以内算同一个」聚类，每簇只留误差最小的那个。
 
-    粗扫只是筛子：逐像素比对差 1 px 就判错，所以粗扫挑出的位置必须再在
-    ±(stride+2) 内逐像素定一次。返回所有「误差与最优几乎相同」的候选，
-    由调用方用 step_hint 做并列裁决（周期性排版会出现一堆同分位置）。
+    为什么不能只取前 6 个：文字页面排版是周期的，一串「差一个行距」的错误位置
+    分数可能略低于正确位置，前 N 名会被它们占满，正确答案直接被筛掉。
     """
-    stride = 2 if high - low > 120 else 1
-    cands: List[Tuple[float, int]] = []
-    for k in range(low, high + 1, stride):
-        err = _coarse_score(canvas, k, frame)
-        if err < 0.35:
-            cands.append((err, k))
-    if not cands:
+    out: List[Tuple[float, int]] = []
+    for err, k in sorted(scored):
+        if any(abs(k - c[1]) <= gap for c in out):
+            continue
+        out.append((err, k))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _scan(
+    canvas: np.ndarray,
+    frame: np.ndarray,
+    low: int,
+    high: int,
+    ignore: Optional[np.ndarray] = None,
+) -> List[Tuple[float, int]]:
+    """在 [low, high] 里挑候选位移：4 相位模糊粗筛 → 聚类 → 逐像素严格复核。
+
+    粗筛只负责「别漏掉正确位置」，所以门槛放得比较松、并按簇去重（不按名次截断）；
+    真正决定接缝位置的是 `_verify`：全分辨率、帧首 + 帧中两段都要对上。
+    """
+    pool = 4
+    phases = _pooled_phases(canvas, pool)
+    fp = _pooled(frame, pool)
+    ip = None
+    if ignore is not None:
+        ip = np.asarray(ignore, dtype=bool)
+        ip = ip[:ip.shape[0] // pool * pool].reshape(-1, pool).mean(axis=1) > 0.5
+
+    band = max(8, _COARSE_BAND // pool)
+    coarse: List[Tuple[float, int]] = []
+    stride = 2 if high - low > 12 else 1
+    # 起点必须对齐到 stride 的整数倍：low 是奇数时，步长 2 的网格会整体错过所有偶数位移
+    # （真实位移 300 而网格只走 1,3,5…299,301，正确答案一次都采不到）
+    start = low + ((-low) % stride)
+    for k in range(start, high + 1, stride):
+        p = k % pool
+        cp = phases[p]
+        ki = (k - p) // pool
+        if ki >= cp.shape[0]:
+            break
+        err = _pool_score(cp, ki, fp, band, ip)
+        if err < 0.22:
+            coarse.append((err, k))
+    if not coarse:
         return []
-    cands.sort()
-    refined: List[Tuple[float, int]] = []
-    for _err, center in cands[:5]:
-        for k in range(max(low, center - stride - 2), min(high, center + stride + 2) + 1):
-            err, used = _score(canvas, k, frame, row_step=1, col_step=2)
-            if used >= 16:
-                refined.append((err, k))
-    if not refined:
+
+    # 先按簇粗筛（比较便宜），再在少数几个簇心附近做全分辨率复核
+    centers = _clusters(coarse, gap=10, limit=20)
+    stage: List[Tuple[float, int]] = []
+    for _err, center in centers:
+        best = (1.0, center)
+        for k in range(max(low, center - 3), min(high, center + 3) + 1):
+            med, bad, used = _band_error(canvas, k, frame, 0, min(150, frame.shape[0]), ignore)
+            if used >= 12 and med + bad < best[0]:
+                best = (med + bad, k)
+        stage.append(best)
+    stage.sort()
+
+    verified: dict = {}
+    for _err, center in stage[:4]:
+        for k in range(max(low, center - 2), min(high, center + 2) + 1):
+            if k not in verified:
+                verified[k] = _verify(canvas, k, frame, ignore)
+    if not verified:
         return []
-    refined.sort()
-    best = refined[0][0]
-    return [c for c in refined if c[0] <= best + 0.003]
+    cands = sorted((s, k) for k, s in verified.items())
+    best_score = cands[0][0]
+    return [(s, k) for s, k in cands if s <= best_score + 0.004]
 
 
 def _overlap_error(canvas: np.ndarray, k: int, frame: np.ndarray, rows: int) -> float:
-    """整段重叠区的「不对行占比」（取逐行占比的中位数）。
-
-    只比顶部几十行是不够的：列表、表格、重复条款这类周期性排版，错的偏移量
-    在顶部几行也能骗过匹配。也不能抽列比对——同一版式里唯一不同的往往只有
-    行号、序号那一小撮像素，抽掉列就把唯一的判据丢了。
-
-    用中位数而不是平均值：选区里常有窗口边框、滚动条、闪烁光标这种「固定占几行
-    的噪声」，它们会把平均值抬高好几个百分点，而中位数只关心「大部分行对不对」。
-    """
-    rows = min(rows, frame.shape[0])
-    if rows < 16:
+    """整段重叠区的误差（保留旧接口，供诊断脚本使用）。"""
+    med, bad, used = _band_error(canvas, k, frame, 0, rows)
+    if used < 12:
         return 1.0
-    left = canvas[k : k + rows]
-    right = frame[:rows]
-    if left.shape != right.shape:
-        return 1.0
-    return float(np.median(_row_frac(left, right)))
+    return med + bad
 
 
 def _find_anchor(
-    canvas: np.ndarray, frame: np.ndarray, probe: int = 90, step_hint: Optional[int] = None
+    canvas: np.ndarray,
+    frame: np.ndarray,
+    probe: int = 90,
+    step_hint: Optional[int] = None,
+    ignore: Optional[np.ndarray] = None,
 ) -> Tuple[int, float]:
     """返回 (canvas 行号, 误差)。canvas 行号即「新帧第一行在长图里的位置」。
 
@@ -171,6 +259,10 @@ def _find_anchor(
       和正确位置一样高，会稳定地错一行；
     * 粗扫必须用「纵向模糊」的误差（见 `_coarse_score`）：逐像素比对差 1 px 就
       判错，粗网格会直接错过真实位移；
+    * 复核必须严格（见 `_verify`）：错十几像素时接缝处会横着切掉半行字，
+      这种「差一点点」的错误只有「明显错行占比」抓得住；
+    * `ignore` 是「两帧同位置没变过」的行（顶部固定的工具栏、贴边悬浮元素），
+      它们不随滚动移动，参与比对只会干扰结果；
     * 误差并列时（排版重复的页面会出现一堆 0 分位置）优先选「位移接近上一步」的：
       滚轮档位固定，相邻两帧的位移通常只差几十像素；
     * step_hint 只用来收缩搜索窗口，窗口里没有可信结果会退回全区间再扫。
@@ -218,7 +310,7 @@ def _find_anchor(
 
     best_k, best = -1, 1.0
     for lo, hi in windows:
-        k, err = pick(_scan(canvas, frame, lo, hi))
+        k, err = pick(_scan(canvas, frame, lo, hi, ignore))
         if err < best:
             best, best_k = err, k
         if best <= _MATCH_OK:
@@ -240,6 +332,7 @@ class _Stitcher:
         self.last_step: Optional[int] = None
         self.canvas_rgb: Optional[np.ndarray] = None
         self.canvas_gray: Optional[np.ndarray] = None
+        self.prev_gray: Optional[np.ndarray] = None
 
     @property
     def rows(self) -> int:
@@ -251,10 +344,14 @@ class _Stitcher:
         gray = _gray(frame)
         if self.canvas_gray is None:
             self.canvas_rgb, self.canvas_gray = rgb, gray
+            self.prev_gray = gray
             self.last_step = None
             return int(frame.height), None
 
-        k, score = _find_anchor(self.canvas_gray, gray, self.probe, self.step_hint)
+        k, score = _find_anchor(
+            self.canvas_gray, gray, self.probe, self.step_hint,
+            ignore=self._static_rows(gray),
+        )
         overlap: Optional[int] = None
         if score <= _MATCH_OK and k >= 0:
             overlap = self.canvas_gray.shape[0] - k      # 新帧顶部之前的行已经有了
@@ -272,6 +369,7 @@ class _Stitcher:
             overlap = frame.height - (self.step_hint or int(frame.height * 0.15))
             self.last_step = None
         overlap = max(0, min(overlap, frame.height))
+        self.prev_gray = gray
         if overlap >= frame.height - 2:
             return overlap, self.last_step
         add_rgb, add_gray = rgb[overlap:], gray[overlap:]
@@ -279,6 +377,20 @@ class _Stitcher:
             self.canvas_rgb = np.vstack([self.canvas_rgb, add_rgb])
             self.canvas_gray = np.vstack([self.canvas_gray, add_gray])
         return overlap, self.last_step
+
+    def _static_rows(self, gray: np.ndarray) -> Optional[np.ndarray]:
+        """找出「两帧里同一屏位置完全没变」的行。
+
+        顶部吸顶工具栏、贴边悬浮按钮这类固定元素在屏幕上不动，正文却在滚，
+        它们和任何位移下的长图都「对不上」，会让匹配分数整体抬高、把正确位移挤掉。
+        做法：和上一帧同行比，几乎零差异的行视为固定元素，匹配时跳过。
+        """
+        prev = getattr(self, "prev_gray", None)
+        if prev is None or prev.shape != gray.shape:
+            return None
+        diff = np.abs(gray.astype(np.int16) - prev.astype(np.int16))
+        return (diff > 8).mean(axis=1) < 0.002
+
 
     def image(self) -> Image.Image:
         if self.canvas_rgb is None:

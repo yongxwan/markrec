@@ -277,19 +277,75 @@ def _trim_pure_black(image: "Image.Image"):
     return cropped.resize((width, height), Image.LANCZOS)
 
 
-def capture_window(hwnd: int) -> "Optional[Image.Image]":
-    """PrintWindow 抓窗口完整画面（被遮挡也正确），失败返回 None 让上层退回截屏裁剪。
+def _grab_screen_rect(rect: tuple) -> "Optional[Image.Image]":
+    """按屏幕物理像素抓一块（DWM 可见边框内就是用户看到的那块画面）。
 
-    两次尝试：先按「物理窗口矩形」整块抓再裁掉 DWM 的透明阴影边（Win10/11 的窗口
-    外圈有 7~8 px 抓不到的边），不理想再用老式 `PrintWindow`（0 标志）。
+    这是截窗口的首选路径，和 FastStone 的做法一样：直接抓屏幕，圆角、边框、
+    阴影一次到位，不用去猜 PrintWindow 的透明边和黑边（之前「高亮的是整个窗口、
+    截出来却小一圈、右边还有黑边」就是猜错了边距）。
+    """
+    left, top, right, bottom = (int(v) for v in rect)
+    width, height = right - left, bottom - top
+    if width <= 0 or height <= 0:
+        return None
+    try:
+        import numpy as np
+
+        import mss
+        from PIL import Image
+
+        with mss.mss() as sct:
+            shot = sct.grab({"left": left, "top": top, "width": width, "height": height})
+            arr = np.asarray(shot)
+        return Image.fromarray(np.ascontiguousarray(arr[:, :, 2::-1]), "RGB")
+    except Exception:
+        return None
+
+
+def _usable_shot(image: "Optional[Image.Image]") -> bool:
+    """画面可用：不是一大片纯黑，也不是一片死白（多半抓到了错误的位置）。"""
+    if image is None or image.width < 8 or image.height < 8:
+        return False
+    try:
+        import numpy as np
+
+        gray = np.asarray(image.convert("L"))
+        if float((gray < 8).mean()) > 0.45:
+            return False
+        if float(gray.std()) < 2.0:
+            return False
+        return True
+    except Exception:
+        return True
+
+
+def capture_window(hwnd: int) -> "Optional[Image.Image]":
+    """抓窗口完整画面；抓不到返回 None 让上层退回截屏裁剪。
+
+    两条路：
+    1. 窗口就在最前面（点选窗口时基本都是这种情况）→ 直接按 DWM 可见边框抓屏幕，
+       结果和用户看到的窗口一模一样，尺寸也一致；
+    2. 窗口被挡住 / 最小化 / 抓屏幕失败 → 退回 PrintWindow（能拿到未遮挡的内容），
+       再按可见边框裁掉透明阴影边、必要时裁掉黑边填充。
     """
     if not IS_WINDOWS:
         return None
+ 
+    frame = _window_rect(hwnd)                    # DWM 可见边框（物理像素）
+    if frame[2] > frame[0] and frame[3] > frame[1]:
+        cx, cy = (frame[0] + frame[2]) // 2, (frame[1] + frame[3]) // 2
+        try:
+            top = window_at(cx, cy)
+        except Exception:
+            top = None
+        if top is not None and top.hwnd == hwnd:
+            shot = _grab_screen_rect(frame)
+            if _usable_shot(shot):
+                return shot
 
     raw = wintypes.RECT()
     user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(raw))
     raw_w, raw_h = raw.right - raw.left, raw.bottom - raw.top
-    frame = _window_rect(hwnd)
     frame_w, frame_h = frame[2] - frame[0], frame[3] - frame[1]
     if raw_w <= 0 or raw_h <= 0:
         return None

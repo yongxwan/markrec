@@ -498,7 +498,13 @@ class Editor(QWidget):
         self._size_label.setText("已复制到剪贴板")
 
     def _save(self) -> None:
-        default = str(Path(self._out_dir) / "MarkRec_shot.png")
+        # 默认文件名带日期时间（精确到秒）：连按几次截图就不会互相覆盖，
+        # 事后按时间也能直接找到是哪一张
+        import datetime as _dt
+
+        default = str(
+            Path(self._out_dir) / f"MarkRec_{_dt.datetime.now():%Y-%m-%d_%H-%M-%S}.png"
+        )
         path, _ = QFileDialog.getSaveFileName(self, "保存图片", default, "PNG 图片 (*.png)")
         if not path:
             return
