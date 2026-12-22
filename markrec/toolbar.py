@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 from . import APP_NAME, __version__, theme
 from .capture import RegionSelector, WindowPicker
 from .config import load_settings, save_settings
+from .cursor_spotlight import parse_color
 from .ffmpeg_utils import DEFAULT_QUALITY, find_ffmpeg, open_in_explorer
 from .hotkeys import HotkeyBridge, install as install_hotkeys, uninstall as uninstall_hotkeys
 from .icons import glyph
@@ -728,6 +729,7 @@ class Toolbar(QWidget):
             title_seconds=title_seconds,
             quality=str(self.settings.get("quality", DEFAULT_QUALITY)),
             cursor_spotlight=bool(self.settings.get("cursor_spotlight", True)),
+            cursor_spotlight_color=parse_color(self.settings.get("cursor_spotlight_color")),
             system_audio=bool(opts.get("system_audio", self.settings.get("system_audio", False))),
         )
 

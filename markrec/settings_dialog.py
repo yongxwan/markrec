@@ -9,8 +9,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QPoint, QSize, Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QDesktopServices, QGuiApplication
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication
 from PySide6.QtWidgets import (
+    QColorDialog,
     QDialog,
     QFileDialog,
     QFrame,
@@ -27,7 +28,15 @@ from . import __version__, theme
 from .config import save_settings
 from .devices import list_microphones
 from .ffmpeg_utils import find_ffmpeg, open_in_explorer
-from .ui.widgets import Card, ComboBox, SegmentedControl, ToggleSwitch, hrow, label
+from .ui.widgets import (
+    Card,
+    ColorSwatchButton,
+    ComboBox,
+    SegmentedControl,
+    ToggleSwitch,
+    hrow,
+    label,
+)
 from .update import RELEASES_PAGE, UpdateError
 from .update import check as check_update
 
@@ -197,12 +206,24 @@ class SettingsDialog(QDialog):
 
         self.spot_toggle = ToggleSwitch()
         card.body.addWidget(
-            hrow(label("鼠标位置加黄色光晕（跟随光标）", "Value"), "stretch", self.spot_toggle)
+            hrow(label("鼠标位置加颜色光晕（跟随光标）", "Value"), "stretch", self.spot_toggle)
+        )
+        self.spot_color_btn = ColorSwatchButton(theme.ACCENT)
+        self.spot_color_btn.clicked.connect(self._pick_spot_color)
+        self.spot_color_label = label(theme.ACCENT.upper(), "Hint")
+        card.body.addWidget(
+            hrow(
+                label("光晕颜色", "Value"),
+                "stretch",
+                self.spot_color_label,
+                self.spot_color_btn,
+            )
         )
         card.body.addWidget(
             label(
                 "抓屏本身不含鼠标指针，讲课录像里观众常常找不到光标在哪。"
-                "开启后会在成片里给光标位置套一圈半透明黄色光晕，屏幕上的观感不变、只影响录制结果。",
+                "开启后会在成片里给光标位置套一圈半透明光晕，默认是软件同款的品牌蓝，"
+                "点右侧色块可以换成任意颜色；屏幕上的观感不变、只影响录制结果。",
                 "Hint",
                 wrap=True,
             )
@@ -304,6 +325,11 @@ class SettingsDialog(QDialog):
         self.fps_seg.set_value(int(settings.get("fps", 30)), emit=False)
         self.quality_seg.set_value(settings.get("quality", "balanced"), emit=False)
         self.spot_toggle.setChecked(bool(settings.get("cursor_spotlight", True)))
+        spot_color = QColor(str(settings.get("cursor_spotlight_color") or theme.ACCENT))
+        if not spot_color.isValid():
+            spot_color = QColor(theme.ACCENT)
+        self.spot_color_btn.set_color(spot_color)
+        self.spot_color_label.setText(spot_color.name().upper())
         index = self.mic_combo.findData(settings.get("mic_name", ""))
         self.mic_combo.setCurrentIndex(index if index >= 0 else 0)
         self.system_toggle.setChecked(bool(settings.get("system_audio", False)))
@@ -315,6 +341,14 @@ class SettingsDialog(QDialog):
         self.delay_seg.set_value(int(settings.get("delay_seconds", 3)), emit=False)
         self.dir_label.setText(str(self._out_dir))
         self.ask_save_toggle.setChecked(bool(settings.get("ask_save", True)))
+
+    def _pick_spot_color(self) -> None:
+        picked = QColorDialog.getColor(
+            self.spot_color_btn.color(), self, "选择光晕颜色"
+        )
+        if picked.isValid():
+            self.spot_color_btn.set_color(picked)
+            self.spot_color_label.setText(picked.name().upper())
 
     def _on_title_toggle(self, checked: bool) -> None:
         self.title_edit.setEnabled(checked)
@@ -332,6 +366,7 @@ class SettingsDialog(QDialog):
                 "fps": int(self.fps_seg.value()),
                 "quality": self.quality_seg.value(),
                 "cursor_spotlight": self.spot_toggle.isChecked(),
+                "cursor_spotlight_color": self.spot_color_btn.color().name().upper(),
                 "mic_name": self.mic_combo.currentData() or "",
                 "system_audio": self.system_toggle.isChecked(),
                 "title_enabled": self.title_toggle.isChecked(),

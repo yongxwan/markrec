@@ -49,7 +49,8 @@ class RecordConfig:
     quality: str = DEFAULT_QUALITY    # compact / balanced / high
     region: Optional[dict] = None      # 物理像素矩形；给了就只录这块（区域录制）
     system_audio: bool = False          # 是否混入电脑播放的声音
-    cursor_spotlight: bool = True       # 鼠标位置画一圈黄色光晕（观众才找得到光标）
+    cursor_spotlight: bool = True       # 鼠标位置画一圈光晕（观众才找得到光标）
+    cursor_spotlight_color: tuple = (0, 103, 192)  # 光晕 RGB，默认品牌蓝 #0067C0
 
     def capture_rect(self) -> dict:
         source = self.region or self.monitor
@@ -252,7 +253,7 @@ class Recorder(QObject):
             # 之前的 0.061 是 66/120 px，挡住内容太多，缩到三分之一。
             spotlight = CursorSpotlight(
                 radius=int(min(region["width"], region["height"]) * 0.0203),
-                color=(0, 103, 192),   # theme.ACCENT #0067C0，和软件图标同一个蓝
+                color=cfg.cursor_spotlight_color,
             )
         left, top = int(region["left"]), int(region["top"])
         try:

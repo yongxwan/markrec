@@ -18,6 +18,26 @@ from typing import Optional
 import numpy as np
 
 _DEFAULT_COLOR = (0, 103, 192)      # 品牌蓝 #0067C0，和软件图标同色
+DEFAULT_COLOR_HEX = "#0067C0"
+
+
+def parse_color(value) -> tuple:
+    """把 `#RRGGBB` / `#RGB` / `(r, g, b)` 解析成 RGB 三元组；认不出来就退回品牌蓝。"""
+    if isinstance(value, str):
+        text = value.strip().lstrip("#")
+        if len(text) == 3:
+            text = "".join(ch * 2 for ch in text)
+        try:
+            if len(text) == 6:
+                return (int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16))
+        except ValueError:
+            pass
+    elif isinstance(value, (tuple, list)) and len(value) >= 3:
+        try:
+            return tuple(max(0, min(255, int(v))) for v in value[:3])
+        except (TypeError, ValueError):
+            pass
+    return _DEFAULT_COLOR
 
 
 def cursor_position() -> Optional[tuple]:
@@ -34,7 +54,7 @@ def cursor_position() -> Optional[tuple]:
 
 
 class CursorSpotlight:
-    """预渲染一张径向渐变的黄色圆，每帧只对圆的包围盒做整数 alpha 混合。"""
+    """预渲染一张径向渐变的光晕圆，每帧只对圆的包围盒做整数 alpha 混合。"""
 
     def __init__(self, radius: int = 66, color: tuple = _DEFAULT_COLOR):
         self.radius = max(24, int(radius))

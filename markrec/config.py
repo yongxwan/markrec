@@ -44,7 +44,8 @@ def _defaults() -> dict:
         "pen_color": 0,          # theme.PEN_COLORS 的下标
         "an_tool": "pen",        # 录制中标注工具：pen / rect / arrow
         "quality": "balanced",   # 编码档位：compact 省空间 / balanced 均衡 / high 高画质
-        "cursor_spotlight": True,  # 鼠标位置画一圈黄色光晕，观众才看得见光标
+        "cursor_spotlight": True,  # 鼠标位置画一圈光晕，观众才看得见光标
+        "cursor_spotlight_color": "#0067C0",  # 光晕颜色，默认品牌蓝
         # 截图
         "shot_action": "editor",  # editor / clipboard / file
         "delay_seconds": 3,

@@ -90,6 +90,58 @@ class Card(QFrame):
             self.body.addWidget(label(title, "CardTitle"))
 
 
+class PenSwatch(QAbstractButton):
+    """标注笔色小圆点。"""
+
+    def __init__(self, color: str, parent=None):
+        super().__init__(parent)
+        self._color = QColor(color)
+        self.setCheckable(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(22, 22)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(3, 3, 16, 16)
+        if self.isChecked():
+            painter.setPen(QPen(QColor(theme.ACCENT), 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawEllipse(QRectF(1, 1, 20, 20))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._color)
+        painter.drawEllipse(rect)
+
+
+class ColorSwatchButton(QAbstractButton):
+    """圆角色块按钮：显示当前颜色，点一下由调用方弹取色对话框。"""
+
+    def __init__(self, color: str = "#0067C0", parent=None):
+        super().__init__(parent)
+        self._color = QColor(color)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(30, 26)
+        self.setToolTip("点击选择颜色")
+
+    def color(self) -> QColor:
+        return QColor(self._color)
+
+    def set_color(self, color) -> None:  # noqa: ANN001 - 接受 QColor / "#RRGGBB"
+        qcolor = QColor(color)
+        if not qcolor.isValid():
+            return
+        self._color = qcolor
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(2, 2, self.width() - 4, self.height() - 4)
+        painter.setPen(QPen(QColor(0, 0, 0, 70), 1.2))
+        painter.setBrush(self._color)
+        painter.drawRoundedRect(rect, 6, 6)
+
+
 class ToggleSwitch(QAbstractButton):
     """Win11 风格的开关，180ms 缓动（符合 HIG「动效 200–400ms 内可感知即可」）。"""
 
