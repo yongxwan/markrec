@@ -731,6 +731,7 @@ class Toolbar(QWidget):
             subtitle=subtitle,
             title_seconds=title_seconds,
             quality=str(self.settings.get("quality", DEFAULT_QUALITY)),
+            encoder=str(self.settings.get("encoder", "auto")),
             cursor_spotlight=bool(self.settings.get("cursor_spotlight", True)),
             cursor_spotlight_color=parse_color(self.settings.get("cursor_spotlight_color")),
             system_audio=bool(opts.get("system_audio", self.settings.get("system_audio", False))),

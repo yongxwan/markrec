@@ -176,11 +176,23 @@ class SettingsDialog(QDialog):
             [("compact", "省空间"), ("balanced", "均衡"), ("high", "高画质")]
         )
         card.body.addWidget(hrow(label("画质 / 体积", "Value"), "stretch", self.quality_seg))
+
+        self.encoder_seg = SegmentedControl([("auto", "自动"), ("software", "软件编码")])
+        card.body.addWidget(hrow(label("编码器", "Value"), "stretch", self.encoder_seg))
         card.body.addWidget(
             label(
                 "省空间：体积约为旧版的 40%（veryfast / crf 26）；"
                 "均衡：约 45%（veryfast / crf 23，推荐）；高画质：medium / crf 22，更吃 CPU。"
                 "输出统一为 H.264 + AAC 的 MP4，Windows 自带播放器、浏览器、手机都能直接放。",
+                "Hint",
+                wrap=True,
+            )
+        )
+        card.body.addWidget(
+            label(
+                "编码器「自动」会先试显卡硬件编码（Intel / NVIDIA / AMD），不行再退回软件 x264；"
+                "4K 或高帧率录制时硬件编码明显更不容易掉帧。"
+                "如果成片出现花屏、颜色发灰，或显卡驱动较老，就切到「软件编码」。",
                 "Hint",
                 wrap=True,
             )
@@ -324,6 +336,7 @@ class SettingsDialog(QDialog):
         settings = self.settings
         self.fps_seg.set_value(int(settings.get("fps", 30)), emit=False)
         self.quality_seg.set_value(settings.get("quality", "balanced"), emit=False)
+        self.encoder_seg.set_value(str(settings.get("encoder", "auto")), emit=False)
         self.spot_toggle.setChecked(bool(settings.get("cursor_spotlight", True)))
         spot_color = QColor(str(settings.get("cursor_spotlight_color") or theme.ACCENT))
         if not spot_color.isValid():
@@ -365,6 +378,7 @@ class SettingsDialog(QDialog):
             {
                 "fps": int(self.fps_seg.value()),
                 "quality": self.quality_seg.value(),
+                "encoder": self.encoder_seg.value(),
                 "cursor_spotlight": self.spot_toggle.isChecked(),
                 "cursor_spotlight_color": self.spot_color_btn.color().name().upper(),
                 "mic_name": self.mic_combo.currentData() or "",

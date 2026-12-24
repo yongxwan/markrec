@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -73,8 +75,143 @@ def encoder_settings(quality: str) -> tuple:
     return QUALITY_PROFILES.get(str(quality), QUALITY_PROFILES[DEFAULT_QUALITY])
 
 
+# ---------- 硬件编码器 ----------
+# libx264 在 1080p 上能跑 70 fps、1440p 42 fps（Ultra 9 285HX 实测），30 fps 录制够用；
+# 但 4K 就吃力了，而且录屏本身还要抓帧、合成光晕。有 QSV / NVENC / AMF 时优先交给 GPU，
+# CPU 空出来给抓屏，掉帧会明显减少。
+# 探测方式是真跑一遍小样编码：-encoders 里列出来但不等于这台机器能用
+# （远程桌面、虚拟机、驱动不全时都会在真正打开编码器的瞬间失败）。
+HARDWARE_ENCODERS = (
+    ("nvenc", "h264_nvenc"),
+    ("qsv", "h264_qsv"),
+    ("amf", "h264_amf"),
+)
+ENCODER_LABELS = {
+    "libx264": "软件编码（x264）",
+    "h264_nvenc": "NVIDIA 硬件编码",
+    "h264_qsv": "Intel 硬件编码",
+    "h264_amf": "AMD 硬件编码",
+}
+
+# 各编码器的质量参数：尽量让 crf 这种「越大越糊」的语义在各家之间对齐
+def _encoder_args(encoder: str, crf: int, preset: str, tune: Optional[str]) -> list:
+    if encoder == "h264_nvenc":
+        return ["-preset", "p4", "-rc", "vbr", "-cq", str(crf), "-b:v", "0"]
+    if encoder == "h264_qsv":
+        return ["-preset", preset, "-global_quality", str(crf)]
+    if encoder == "h264_amf":
+        return ["-quality", "balanced", "-rc", "cqp",
+                "-qp_i", str(crf), "-qp_p", str(crf), "-qp_b", str(crf)]
+    return ["-preset", preset, "-crf", str(crf), *(("-tune", tune) if tune else ())]
+
+
+def _cache_path() -> Path:
+    return Path(tempfile.gettempdir()) / "markrec_encoder_probe.json"
+
+
+_version_cache: dict = {}
+
+
+def ffmpeg_major(ffmpeg: str) -> int:
+    """ffmpeg 主版本号；读不出来按 0 处理。"""
+    if ffmpeg in _version_cache:
+        return _version_cache[ffmpeg]
+    major = 0
+    try:
+        out = subprocess.run(
+            [ffmpeg, "-hide_banner", "-version"], capture_output=True, text=True,
+            encoding="utf-8", errors="ignore", timeout=15, **_no_window_kwargs(),
+        ).stdout.splitlines()[0]
+        match = re.search(r"version\s+n?(\d+)\.", out)
+        if match:
+            major = int(match.group(1))
+    except Exception:
+        major = 0
+    _version_cache[ffmpeg] = major
+    return major
+
+
+def _vfr_args(ffmpeg: str) -> list:
+    """可变帧率的开关：ffmpeg 5 以前叫 -vsync vfr。"""
+    if 0 < ffmpeg_major(ffmpeg) < 5:
+        return ["-vsync", "vfr"]
+    return ["-fps_mode", "vfr"]
+
+
+def _probe_encoder(ffmpeg: str, encoder: str) -> bool:
+    """真编 6 帧 320×240 看能不能成，避免选出个「列得出来但打不开」的编码器。"""
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "rawvideo", "-pixel_format", "bgra",
+        "-video_size", "320x240", "-framerate", "30", "-i", "-",
+        "-an", "-c:v", encoder, *_encoder_args(encoder, 26, "veryfast", None),
+        "-pix_fmt", "yuv420p", "-f", "null", "-",
+    ]
+    try:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, **_no_window_kwargs(),
+        )
+        frame = bytes(320 * 240 * 4)
+        for _ in range(6):
+            proc.stdin.write(frame)
+        proc.stdin.close()
+        proc.wait(timeout=20)
+        return proc.returncode == 0
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False
+
+
+def detect_encoder(ffmpeg: str, prefer: str = "auto") -> str:
+    """挑一个能用的 H.264 编码器。prefer='software' 时强制 libx264。
+
+    探测结果按 ffmpeg 路径 + 修改时间缓存在临时目录：第一次启动多花 0.2 秒，
+    之后直接读缓存，不会每次录制都探测一遍。
+    """
+    if str(prefer).lower() in ("software", "x264", "libx264"):
+        return "libx264"
+    try:
+        stat = os.stat(ffmpeg)
+        key = f"{ffmpeg}|{stat.st_size}|{int(stat.st_mtime)}"
+    except Exception:
+        key = ffmpeg
+    cache: dict = {}
+    path = _cache_path()
+    try:
+        if path.exists():
+            cache = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        cache = {}
+    hit = cache.get(key)
+    if isinstance(hit, str) and (hit == "libx264" or any(e[1] == hit for e in HARDWARE_ENCODERS)):
+        if hit == "libx264" or _probe_encoder(ffmpeg, hit):
+            return hit
+    chosen = "libx264"
+    for _name, enc in HARDWARE_ENCODERS:
+        if _probe_encoder(ffmpeg, enc):
+            chosen = enc
+            break
+    try:
+        cache[key] = chosen
+        path.write_text(json.dumps(cache), encoding="utf-8")
+    except Exception:
+        pass
+    return chosen
+
+
 class FFmpegWriter:
-    """把 BGRA 原始帧通过 stdin 管道喂给 ffmpeg，编码成 H.264 MP4。"""
+    """把 BGRA 原始帧通过 stdin 管道喂给 ffmpeg，编码成 H.264 MP4。
+
+    时间轴用「墙钟时间戳 + 可变帧率」：
+    ffmpeg 给每一帧打上它读到这帧时的真实时刻（-use_wallclock_as_timestamps），
+    再按 vfr 输出。这样成片时长恒等于真实录制时长——少抓了几帧只是画面跳一下，
+    不会像固定帧率那样把整段视频「压短」，音轨也就不会越跑越偏（0.3.22 的表现是
+    录 3 秒只出 2 秒视频，声音听起来比画面慢半拍）。
+    """
 
     def __init__(
         self,
@@ -86,26 +223,30 @@ class FFmpegWriter:
         crf: int = 23,
         preset: str = "veryfast",
         tune: Optional[str] = None,
+        encoder: str = "libx264",
     ):
         self.width = width
         self.height = height
         self.fps = fps
+        self.encoder = encoder
         self.output = Path(output)
         self.frames_written = 0
         self._log_path = Path(tempfile.mkstemp(prefix="markrec_ffmpeg_", suffix=".log")[1])
         self._log = open(self._log_path, "wb")
         cmd = [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+            # 输入时间戳取「ffmpeg 读到这一帧的真实时刻」
+            "-use_wallclock_as_timestamps", "1",
             "-f", "rawvideo",
             "-pixel_format", "bgra",
             "-video_size", f"{width}x{height}",
             "-framerate", str(fps),
             "-i", "-",
             "-an",
-            "-c:v", "libx264",
-            "-preset", preset,
-            "-crf", str(crf),
-            *(("-tune", tune) if tune else ()),
+            "-c:v", encoder,
+            *_encoder_args(encoder, crf, preset, tune),
+            # 保持真实时间轴：帧不齐就少出帧，不靠重复帧凑数
+            *_vfr_args(ffmpeg),
             "-pix_fmt", "yuv420p",
             # 关键帧（I 帧）间隔：4K 画面一个 I 帧就要 300 KB 左右，
             # 之前每 2 秒一个 I 帧，光 I 帧就吃掉 1.5 Mbps，画面其实几乎不动。
@@ -138,8 +279,16 @@ class FFmpegWriter:
             raise RuntimeError("ffmpeg 进程未就绪")
         if frame.shape[0] != self.height or frame.shape[1] != self.width:
             frame = frame[: self.height, : self.width]
+        data = memoryview(np.ascontiguousarray(frame)).cast("B")
+        # 一帧 1080p 是 8 MB、4K 是 33 MB，BufferedWriter 单次 write 会自己循环写完，
+        # 但这里显式循环，避免某些 Python 版本上 write 提前返回导致帧错位
         try:
-            self._proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+            view = data
+            while len(view):
+                written = self._proc.stdin.write(view)
+                if not written:
+                    raise RuntimeError(self.error_text() or "写入 ffmpeg 失败")
+                view = view[written:]
             self.frames_written += 1
         except (BrokenPipeError, ValueError) as exc:
             raise RuntimeError(self.error_text() or str(exc)) from exc
@@ -250,7 +399,8 @@ def _run_ffmpeg_with_progress(cmd: list, duration: Optional[float], on_progress)
 
 
 def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
-              duration: Optional[float] = None, on_progress=None) -> Path:
+              duration: Optional[float] = None, on_progress=None,
+              audio_offset: float = 0.0) -> Path:
     """把已编码的视频与音频封装成 MP4。
 
     audio 可以是单个 WAV（0.2 的麦克风老路径），也可以是 WAV 列表：
@@ -259,9 +409,15 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
 
     duration 是视频时长（秒），给了就能把封装进度报出来；on_progress 收到
     0–1 的比例，-1 表示「正在收尾、进度不可知」。
+
+    audio_offset 是「音轨比画面早开始多少秒」：麦克风/环回设备打开有几十到
+    两百毫秒的启动延迟，不校正的话口型和字音就对不上。正数从音轨头部裁掉，
+    负数在音轨头部补静音。
     """
     tracks = [audio] if not isinstance(audio, (list, tuple)) else list(audio)
     tracks = [Path(t) for t in tracks]
+    video = Path(video)
+    output = Path(output)
     base = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(video),
@@ -269,13 +425,34 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
     for track in tracks:
         base += ["-i", str(track)]
 
+    shift = 0.0
+    try:
+        shift = float(audio_offset)
+    except (TypeError, ValueError):
+        shift = 0.0
+    if abs(shift) < 0.05:
+        shift = 0.0
+
+    def _sync_filter() -> str:
+        if not shift:
+            return ""
+        if shift > 0:
+            return f"atrim=start={shift:.3f},asetpts=PTS-STARTPTS,"
+        return f"adelay={int(round(-shift * 1000))}:all=1,"
+
+    fix = _sync_filter()
+
     if len(tracks) == 1:
+        audio_args = []
+        if fix:
+            audio_args = ["-af", fix.rstrip(",")]
         cmd = base + [
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "copy",
             "-c:a", "aac",
             "-b:a", "160k",
             "-ac", "1",
+            *audio_args,
             "-shortest",
             "-movflags", "+faststart",
         ]
@@ -285,11 +462,14 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
         labels = []
         for index in range(len(tracks)):
             label = f"a{index + 1}"
-            chains.append(
-                f"[{index + 1}:a]aresample=48000,"
-                f"aformat=sample_fmts=fltp:channel_layouts=mono,"
-                f"volume={gains[index]}[{label}]"
-            )
+            parts = [
+                "aresample=48000",
+                "aformat=sample_fmts=fltp:channel_layouts=mono",
+                f"volume={gains[index]}",
+            ]
+            if fix:
+                parts.append(fix.rstrip(","))
+            chains.append(f"[{index + 1}:a]" + ",".join(parts) + f"[{label}]")
             labels.append(f"[{label}]")
         chains.append(
             "".join(labels) + f"amix=inputs={len(tracks)}:duration=longest:normalize=0[a]"

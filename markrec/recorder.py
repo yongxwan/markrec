@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import queue
 import shutil
 import tempfile
 import threading
@@ -27,7 +28,9 @@ from .audio import AudioCapture
 from .cursor_spotlight import CursorSpotlight, cursor_position
 from .ffmpeg_utils import (
     DEFAULT_QUALITY,
+    ENCODER_LABELS,
     FFmpegWriter,
+    detect_encoder,
     encoder_settings,
     find_ffmpeg,
     mux_audio,
@@ -51,6 +54,7 @@ class RecordConfig:
     system_audio: bool = False          # 是否混入电脑播放的声音
     cursor_spotlight: bool = True       # 鼠标位置画一圈光晕（观众才找得到光标）
     cursor_spotlight_color: tuple = (0, 103, 192)  # 光晕 RGB，默认品牌蓝 #0067C0
+    encoder: str = "auto"               # auto = 有硬件编码就用，software = 强制 x264
 
     def capture_rect(self) -> dict:
         source = self.region or self.monitor
@@ -98,6 +102,7 @@ class Recorder(QObject):
         self._elapsed = 0.0
         self._output: Optional[Path] = None
         self._recording = False
+        self.encoder_name = ""     # 本次录制实际用的编码器（记日志/排查用）
 
     # ---------- 对外接口 ----------
     @property
@@ -168,10 +173,34 @@ class Recorder(QObject):
             fps = max(5, int(cfg.fps))
 
             preset, crf, tune = encoder_settings(cfg.quality)
+            encoder = detect_encoder(ffmpeg, cfg.encoder)
             writer = FFmpegWriter(
-                ffmpeg, video_tmp, width, height, fps, crf=crf, preset=preset, tune=tune
+                ffmpeg, video_tmp, width, height, fps,
+                crf=crf, preset=preset, tune=tune, encoder=encoder,
             )
+            self.encoder_name = encoder
+            self.started.emit(str(output))
 
+            # 片头标题帧：直接写进同一条编码管道，成片里剪辑点干净。
+            # 这里按真实时间铺开发帧——时间戳取的是墙钟，瞬发写完会让这 1.6 秒的
+            # 片头在成片里只剩几毫秒。
+            if cfg.title.strip() and cfg.title_seconds > 0:
+                frame_interval = 1.0 / fps
+                t_title = time.perf_counter()
+                for index, frame in enumerate(
+                    render_frames(width, height, cfg.title, cfg.subtitle, fps, cfg.title_seconds)
+                ):
+                    writer.write(frame)
+                    target = t_title + (index + 1) * frame_interval
+                    delay = target - time.perf_counter()
+                    if delay > 0:
+                        time.sleep(delay)
+                    # 停得比片头还快时，至少留下这一帧，不产出空文件
+                    if self._stop_event.is_set():
+                        break
+
+            # 音频放在片头之后才开：片头是固定 1.6 秒的静帧，若提前开始录音，
+            # 人声会和画面错位（这也是「声音比画面慢半拍」的来源之一）
             if cfg.wants_mic or cfg.system_audio:
                 audio = AudioCapture(
                     mic_device=cfg.mic_device,
@@ -187,24 +216,11 @@ class Recorder(QObject):
                     for note in audio.notes:
                         self.notice.emit(note)
 
-            self.started.emit(str(output))
-
-            # 片头标题帧：直接写进同一条编码管道，成片里剪辑点干净
-            if cfg.title.strip() and cfg.title_seconds > 0:
-                for frame in render_frames(
-                    width, height, cfg.title, cfg.subtitle, fps, cfg.title_seconds
-                ):
-                    writer.write(frame)
-                    self._written_update(writer.frames_written, fps, video_tmp)
-                    # 停得比片头还快时，至少留下这一帧，不产出空文件
-                    if self._stop_event.is_set():
-                        break
-
-            self._capture_loop(region, fps, writer, layer, compositor, video_tmp, cfg)
+            duration, frames, video_start = self._capture_loop(
+                region, fps, writer, layer, compositor, video_tmp, cfg
+            )
 
             # ---- 收尾：从这里开始界面进入「保存中」状态，逐步报进度 ----
-            frames = writer.frames_written
-            duration = frames / float(fps) if fps else 0.0
 
             def report(percent: float, stage: str) -> None:
                 if percent is None or percent < 0:
@@ -215,7 +231,16 @@ class Recorder(QObject):
 
             if audio is not None:
                 report(-1, "写入音轨")
+            audio_start = getattr(audio, "started_at", None) if audio is not None else None
             tracks = audio.stop() if audio is not None else []
+
+            # 麦克风/环回设备打开要几十到两百毫秒，音轨头部因此比画面早一点。
+            # 把这段差值交给 ffmpeg 裁掉（或补静音），口型才对得上。
+            audio_offset = 0.0
+            if audio_start is not None:
+                audio_offset = max(-1.0, min(1.0, video_start - audio_start))
+                if abs(audio_offset) < 0.05:
+                    audio_offset = 0.0
 
             report(-1, "结束编码")
             writer.close()
@@ -227,6 +252,7 @@ class Recorder(QObject):
                         ffmpeg, video_tmp, tracks, output,
                         duration=duration,
                         on_progress=lambda p: report(p, "封装音轨"),
+                        audio_offset=audio_offset,
                     )
                 except Exception as exc:
                     self.notice.emit(f"音频封装失败，已保留无声视频：{exc}")
@@ -273,7 +299,19 @@ class Recorder(QObject):
         compositor: LayerCompositor,
         video_tmp: Path,
         cfg: RecordConfig,
-    ) -> None:
+    ) -> tuple:
+        """抓屏线程只负责「按拍子抓帧」，编码+合成在另一个线程里做。
+
+        为什么必须拆开：往 ffmpeg 的 stdin 写一帧 1080p 要 8 MB、4K 要 33 MB，
+        管道缓冲区很小，写操作会一直堵到编码器把这一帧吃掉（1080p 约 15–30 ms）。
+        0.3.22 把抓帧和写管道放在同一个线程，等于抓一帧就要等编码器一口，
+        30 fps 自然追不上；当时用「重复写同一帧补时长」来遮羞，成片就是一段
+        静止画面突然跳一下 —— 用户看到的卡顿和掉帧都是这么来的。
+
+        现在抓帧线程从不阻塞在编码上：队列满了就丢掉最旧的一帧。时间轴用墙钟
+        时间戳（见 FFmpegWriter），丢帧只影响画面细腻度，不会缩短成片、不会
+        让音画错位。
+        """
         interval = 1.0 / fps
         sct = mss.mss()
         spotlight = None
@@ -285,66 +323,90 @@ class Recorder(QObject):
                 color=cfg.cursor_spotlight_color,
             )
         left, top = int(region["left"]), int(region["top"])
+
+        # 队列只留 2 帧：画面延迟最小（编码器落后超过 2 帧就说明它跟不上，
+        # 此时多留帧只会让人看到「延迟播放」）
+        frames: "queue.Queue" = queue.Queue(maxsize=2)
+        errors: list = []
+        stats = {"dropped": 0}
+
+        def encode_loop() -> None:
+            while True:
+                shot = frames.get()
+                if shot is None:
+                    return
+                try:
+                    frame = np.asarray(shot)  # BGRA 拷贝，放在编码线程做
+                    if layer is not None and layer.version:
+                        layer.composite_into(frame, compositor)
+                    if spotlight is not None:
+                        pos = cursor_position()
+                        if pos is not None:
+                            spotlight.apply(frame, pos[0] - left, pos[1] - top)
+                    writer.write(frame)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(exc)
+                    return
+
+        encoder_thread = threading.Thread(target=encode_loop, name="markrec-encode", daemon=True)
+        encoder_thread.start()
+
+        start = time.perf_counter()
+        deadline = start
+        last_tick = start
         try:
-            start = time.perf_counter()
-            written = writer.frames_written
-            last_tick = start
-            last_frame = None
             while not self._stop_event.is_set():
+                if errors:
+                    raise errors[0]
                 shot = sct.grab(region)
-                frame = np.asarray(shot)  # BGRA, 高度已按偶数裁剪
-                if layer is not None and layer.version:
-                    layer.composite_into(frame, compositor)
-                if spotlight is not None:
-                    pos = cursor_position()
-                    if pos is not None:
-                        # 光晕要跟着这一帧的内容走，所以补帧时用的是同一帧
-                        spotlight.apply(frame, pos[0] - left, pos[1] - top)
-                writer.write(frame)
-                written += 1
-                last_frame = frame
+                try:
+                    frames.put_nowait(shot)
+                except queue.Full:
+                    try:
+                        frames.get_nowait()
+                        stats["dropped"] += 1
+                    except queue.Empty:
+                        pass
+                    try:
+                        frames.put_nowait(shot)
+                    except queue.Full:
+                        pass
+
+                deadline += interval
+                delay = deadline - time.perf_counter()
+                if delay > 0:
+                    time.sleep(min(delay, interval))
+                else:
+                    # 抓不过来（4K、多个显示器、机器正忙）：欠下的拍子直接作废，
+                    # 不再像旧版那样重复写同一帧硬凑时长
+                    deadline = time.perf_counter()
 
                 now = time.perf_counter()
-                target = start + written * interval
-                if now < target:
-                    time.sleep(min(target - now, interval))
-                else:
-                    # 落后于时间轴（4K 抓帧/编码慢）时一次补齐所有欠帧，
-                    # 而不是每轮只补一帧——否则欠的时间永远追不回来，成片会比真实时长短
-                    behind = now - target
-                    missing = int(behind / interval)
-                    for _ in range(min(missing, fps * 4)):
-                        if self._stop_event.is_set():
-                            break
-                        writer.write(frame)
-                        written += 1
-                    if missing:
-                        now = time.perf_counter()
-
                 if now - last_tick >= 0.4:
                     last_tick = now
-                    self._written_update(written, fps, video_tmp)
-
-            # 收尾补齐：让视频时长严格对齐真实录制时长，音轨就不会越走越前
-            if last_frame is not None:
-                elapsed = time.perf_counter() - start
-                pad = 0
-                while written < int(elapsed * fps) and pad < fps * 4:
-                    writer.write(last_frame)
-                    written += 1
-                    pad += 1
+                    self._written_update(now - start, video_tmp)
         finally:
+            # 队列里剩下的帧也要编完，否则最后 0.1 秒会被吞掉
+            try:
+                frames.put(None, timeout=30)
+            except queue.Full:
+                pass
+            encoder_thread.join(timeout=60)
             self._close_quietly(sct)
 
-    def _written_update(self, written: int, fps: int, video_tmp: Path) -> None:
-        elapsed = written / max(fps, 1)
+        elapsed = time.perf_counter() - start
+        self._written_update(elapsed, video_tmp)
+        return elapsed, writer.frames_written, start
+
+    def _written_update(self, elapsed: float, video_tmp: Path) -> None:
+        # 进度按真实时间走：成片时长本来就等于真实时长（墙钟时间戳）
         with self._lock:
-            self._elapsed = elapsed
+            self._elapsed = max(0.0, float(elapsed))
         try:
             size = video_tmp.stat().st_size if video_tmp.exists() else 0
         except Exception:
             size = 0
-        self.tick.emit(elapsed, size)
+        self.tick.emit(self._elapsed, size)
 
     @staticmethod
     def _close_quietly(obj) -> None:

@@ -11,6 +11,7 @@ PortAudio 那条路要额外的虚拟声卡设备；soundcard 直接支持「录
 from __future__ import annotations
 
 import threading
+import time
 import wave
 from pathlib import Path
 from typing import List, Optional
@@ -45,6 +46,7 @@ class _MicStream:
         self.samplerate = 48000
         self.error: Optional[str] = None
         self.level = 0.0
+        self.started_at: Optional[float] = None
         self._chunks: List[np.ndarray] = []
         self._lock = threading.Lock()
         self._stream = None
@@ -68,6 +70,7 @@ class _MicStream:
             )
             self._stream.start()
             self._active = True
+            self.started_at = time.perf_counter()
             return True
         except Exception as exc:
             self.error = f"麦克风打开失败：{exc}"
@@ -107,6 +110,7 @@ class _LoopbackStream:
         self.samplerate = 48000
         self.error: Optional[str] = None
         self.level = 0.0
+        self.started_at: Optional[float] = None
         self._chunks: List[np.ndarray] = []
         self._lock = threading.Lock()
         self._recorder = None
@@ -133,6 +137,7 @@ class _LoopbackStream:
             self._active = True
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
+            self.started_at = time.perf_counter()
             return True
         except Exception as exc:  # noqa: BLE001
             self.error = f"系统声音打开失败：{exc}"
@@ -184,6 +189,8 @@ class AudioCapture:
         self.notes: List[str] = []
         self._mic: Optional[_MicStream] = None
         self._system: Optional[_LoopbackStream] = None
+        # 最早一路音频真正开始入库的时间（perf_counter），给录制端算音画偏移用
+        self.started_at: Optional[float] = None
 
     def start(self, mic_path: Path, system_path: Path) -> bool:
         self._mic_path = Path(mic_path)
@@ -193,12 +200,22 @@ class AudioCapture:
             if not self._mic.open():
                 self.notes.append(f"麦克风未启用：{self._mic.error}")
                 self._mic = None
+            else:
+                self._mark_started(self._mic.started_at)
         if self.system_enabled:
             self._system = _LoopbackStream()
             if not self._system.open():
                 self.notes.append(f"系统声音未启用：{self._system.error}")
                 self._system = None
+            else:
+                self._mark_started(self._system.started_at)
         return self._mic is not None or self._system is not None
+
+    def _mark_started(self, stamp: Optional[float]) -> None:
+        if stamp is None:
+            return
+        if self.started_at is None or stamp < self.started_at:
+            self.started_at = stamp
 
     def stop(self) -> List[Path]:
         paths: List[Path] = []
