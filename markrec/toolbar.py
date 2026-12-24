@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import shutil
 from typing import TYPE_CHECKING, List, Optional
 
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMenu,
+    QProgressDialog,
     QToolButton,
     QWidget,
 )
@@ -195,6 +197,7 @@ class Toolbar(QWidget):
         self.settings = load_settings()
         self._drag: Optional[QPoint] = None
         self._last_output: Optional[Path] = None
+        self._finishing = False        # 停止已点过、正在封装 MP4
         self._editors: List[Editor] = []
         self._selector: Optional[RegionSelector] = None
         self._picker: Optional[WindowPicker] = None
@@ -739,7 +742,9 @@ class Toolbar(QWidget):
         recorder.tick.connect(self._on_tick)
         recorder.finished.connect(self._on_finished)
         recorder.failed.connect(self._on_failed)
+        recorder.finalizing.connect(self._on_finalizing)
         recorder.notice.connect(lambda msg: self.toast.show_text(msg, self.bar or self))
+        self._finishing = False
         if not recorder.start(cfg, self.layer):
             self._dispose_overlay()
             self.show()
@@ -864,9 +869,21 @@ class Toolbar(QWidget):
             self.overlay.update()
 
     def _stop_recording(self) -> None:
-        if self.recorder is not None and self.recorder.recording:
-            self.toast.show_text("正在封装 MP4，请稍候…", self.bar or self)
-            self.recorder.stop()
+        if self.recorder is None or not self.recorder.recording:
+            return
+        # 停止只能生效一次：封装 50 分钟的片子要几秒到十几秒，这期间
+        # 再点「停止」（或按 F9）只是重复请求，干脆直接拦住，别让人以为没反应
+        if self._finishing:
+            self.toast.show_text("正在保存 MP4，请稍候…", self.bar or self)
+            return
+        self._finishing = True
+        if self.bar is not None:
+            self.bar.set_finalizing(-1, "正在结束录制…")
+        self.recorder.stop()
+
+    def _on_finalizing(self, percent: int, stage: str) -> None:
+        if self.bar is not None:
+            self.bar.set_finalizing(percent, stage)
 
     def _on_started(self, path: str) -> None:
         self.toast.show_text(f"录制中：{Path(path).name}", self.bar or self)
@@ -885,7 +902,7 @@ class Toolbar(QWidget):
                 if target.resolve() != source.resolve():
                     if target.exists():
                         target.unlink()
-                    shutil.move(str(source), str(target))
+                    self._move_with_progress(source, target)
                 # 记住这个目录：下次录制的默认位置、下次询问的起始位置都用它
                 self.settings["output_dir"] = str(target.parent)
                 self.settings["last_save_dir"] = str(target.parent)
@@ -896,6 +913,49 @@ class Toolbar(QWidget):
         self._last_output = source
         size = source.stat().st_size / (1024 * 1024) if source.exists() else 0
         self.toast.show_text(f"已保存 {source.name}（{size:.1f} MB）", self)
+
+    def _move_with_progress(self, source: Path, target: Path) -> None:
+        """把录好的文件搬到用户选的位置。
+
+        同一个盘直接改名（瞬间完成）；换盘才真的要复制整份文件，
+        这时给个进度条——几百 MB 到一两 GB 的片子复制起来同样会"看起来卡死"。
+        """
+        try:
+            os.replace(str(source), str(target))
+            return
+        except OSError:
+            pass
+        total = max(1, source.stat().st_size)
+        dialog = QProgressDialog("正在移动到所选位置…", "取消", 0, 100, self)
+        dialog.setWindowTitle("保存录屏")
+        dialog.setWindowModality(Qt.WindowModality.ApplicationModal)
+        dialog.setMinimumDuration(0)
+        dialog.setValue(0)
+        chunk = 8 * 1024 * 1024
+        done = 0
+        try:
+            with open(source, "rb") as src, open(target, "wb") as dst:
+                while True:
+                    buf = src.read(chunk)
+                    if not buf:
+                        break
+                    dst.write(buf)
+                    done += len(buf)
+                    dialog.setValue(int(done * 100 / total))
+                    QApplication.processEvents()
+                    if dialog.wasCanceled():
+                        raise RuntimeError("已取消")
+            shutil.copystat(str(source), str(target))
+            source.unlink()
+        except Exception:
+            try:
+                if target.exists() and target.stat().st_size < total:
+                    target.unlink()
+            except Exception:
+                pass
+            raise
+        finally:
+            dialog.close()
 
     def _ask_save_path(self, source: Path) -> Optional[Path]:
         """停止后让使用者选保存位置；取消则留在默认目录。
@@ -930,9 +990,11 @@ class Toolbar(QWidget):
         self.toast.show_text(f"录制失败：{message}", self)
 
     def _leave_recording_ui(self) -> None:
+        self._finishing = False
         self._uninstall_hotkeys()
         if self.bar is not None:
             self.bar.hide()
+            self.bar.reset()
         self._dispose_overlay()
         self._recording_region = None
         self.show()

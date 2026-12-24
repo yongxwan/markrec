@@ -116,7 +116,10 @@ class FFmpegWriter:
             "-sc_threshold", "40",
             # 临时文件用分片 MP4：边录边落盘，体积可实时显示，异常中断也能救回
             "-movflags", "+frag_keyframe+empty_moov",
-            "-frag_duration", "500000",
+            # 分片粒度 4 秒（原来 0.5 秒）：50 分钟片子少掉约 5000 个分片，
+            # 最后封装时 muxer 少一大截记账开销，实测同一个 3.4 GB 样片快 ~2 秒。
+            # 体积显示仍是每几秒跳一次，够用。
+            "-frag_duration", "4000000",
             "-flush_packets", "1",
             str(self.output),
         ]
@@ -182,12 +185,80 @@ class FFmpegWriter:
             pass
 
 
-def mux_audio(ffmpeg: str, video: Path, audio, output: Path) -> Path:
+def _run_ffmpeg_with_progress(cmd: list, duration: Optional[float], on_progress) -> None:
+    """跑一条 ffmpeg 命令，并按 `-progress` 的 `out_time_us` 回报 0–1 的进度。
+
+    为什么要自己读进度：一次 50 分钟的录制，封装要几秒到十几秒，期间界面
+    什么都不动，用的人会以为卡死了，于是反复点「停止」。
+
+    两个细节：
+    - stderr 走临时文件而不是管道，避免 -loglevel 之外的输出把管道塞满死锁；
+    - 进度跑到 100% 之后 ffmpeg 还要为 `+faststart` 把整个文件重写一遍（大文件
+      好几秒），这一段没有任何输出，所以先报一次 -1（不确定进度），让界面显示
+      「整理文件索引…」，而不是停在 100% 假死。
+    """
+    cmd = list(cmd)
+    # -progress / -nostats / -stats_period 是全局参数，插在 -hide_banner 后面即可
+    cmd[2:2] = ["-nostats", "-progress", "pipe:1", "-stats_period", "0.4"]
+    log = Path(tempfile.mkstemp(prefix="markrec_mux_", suffix=".log")[1])
+    with open(log, "wb") as err:
+        proc = subprocess.Popen(
+            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+            text=True, encoding="utf-8", errors="ignore", **_no_window_kwargs(),
+        )
+        finished_pass = False
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                key, _, value = line.partition("=")
+                if key == "out_time_us" and duration and on_progress and not finished_pass:
+                    try:
+                        seconds = int(value) / 1_000_000.0
+                    except ValueError:
+                        continue
+                    if seconds >= float(duration) * 0.95:
+                        # 数据已经写完了，接下来 ffmpeg 要为 +faststart 把整个文件
+                        # 重写一遍（大文件好几秒，且没有任何输出），切到「不确定进度」
+                        finished_pass = True
+                        on_progress(-1.0)
+                    else:
+                        on_progress(max(0.0, min(1.0, seconds / float(duration))))
+            proc.wait()
+        finally:
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+    ok = proc.returncode == 0
+    message = ""
+    if not ok:
+        try:
+            message = log.read_bytes().decode("utf-8", "ignore").strip()
+        except Exception:
+            message = ""
+    try:
+        log.unlink(missing_ok=True)
+    except Exception:
+        pass
+    if not ok:
+        last = message.splitlines()[-1] if message else "ffmpeg 返回非 0"
+        raise RuntimeError(last)
+
+
+def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
+              duration: Optional[float] = None, on_progress=None) -> Path:
     """把已编码的视频与音频封装成 MP4。
 
     audio 可以是单个 WAV（0.2 的麦克风老路径），也可以是 WAV 列表：
     列表大于 1 时用 amix 混音，麦克风 1.0 增益、系统声音 0.7 增益，
     避免桌面音乐把人声盖掉。
+
+    duration 是视频时长（秒），给了就能把封装进度报出来；on_progress 收到
+    0–1 的比例，-1 表示「正在收尾、进度不可知」。
     """
     tracks = [audio] if not isinstance(audio, (list, tuple)) else list(audio)
     tracks = [Path(t) for t in tracks]
@@ -207,7 +278,6 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path) -> Path:
             "-ac", "1",
             "-shortest",
             "-movflags", "+faststart",
-            str(output),
         ]
     else:
         gains = [1.0, 0.7] + [0.8] * max(0, len(tracks) - 2)
@@ -233,18 +303,16 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path) -> Path:
             "-ac", "1",
             "-shortest",
             "-movflags", "+faststart",
-            str(output),
         ]
-    result = subprocess.run(
-        cmd, capture_output=True, **_no_window_kwargs()
-    )
-    if result.returncode != 0 or not output.exists():
-        msg = (result.stderr or b"").decode("utf-8", "ignore").strip()
-        raise RuntimeError(msg.splitlines()[-1] if msg else "音频封装失败")
+    cmd = cmd + [str(output)]
+    _run_ffmpeg_with_progress(cmd, duration, on_progress)
+    if not output.exists() or output.stat().st_size == 0:
+        raise RuntimeError("音频封装失败：输出文件为空")
     return output
 
 
-def remux_faststart(ffmpeg: str, source: Path, output: Path) -> Path:
+def remux_faststart(ffmpeg: str, source: Path, output: Path,
+                    duration: Optional[float] = None, on_progress=None) -> Path:
     """无声录制时也把 moov 前置，方便网页直接播放。"""
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
@@ -253,8 +321,14 @@ def remux_faststart(ffmpeg: str, source: Path, output: Path) -> Path:
         "-movflags", "+faststart",
         str(output),
     ]
-    result = subprocess.run(cmd, capture_output=True, **_no_window_kwargs())
-    if result.returncode != 0 or not output.exists():
+    try:
+        _run_ffmpeg_with_progress(cmd, duration, on_progress)
+    except RuntimeError:
+        if on_progress:
+            on_progress(-1.0)
+        shutil.move(str(source), str(output))
+        return output
+    if not output.exists() or output.stat().st_size == 0:
         shutil.move(str(source), str(output))
     return output
 

@@ -84,6 +84,8 @@ def _unique(path: Path) -> Path:
 class Recorder(QObject):
     started = Signal(str)          # 输出文件路径
     tick = Signal(float, int)      # 已录制秒数, 临时文件字节数
+    # 收尾阶段进度：百分比 0–100（-1 = 进度不可知，只显示阶段文字），阶段文字
+    finalizing = Signal(int, str)
     finished = Signal(str)         # 最终文件路径
     failed = Signal(str)
     notice = Signal(str)           # 非致命提示（例如麦克风不可用）
@@ -200,19 +202,46 @@ class Recorder(QObject):
 
             self._capture_loop(region, fps, writer, layer, compositor, video_tmp, cfg)
 
+            # ---- 收尾：从这里开始界面进入「保存中」状态，逐步报进度 ----
+            frames = writer.frames_written
+            duration = frames / float(fps) if fps else 0.0
+
+            def report(percent: float, stage: str) -> None:
+                if percent is None or percent < 0:
+                    value = -1
+                else:
+                    value = int(round(max(0.0, min(1.0, percent)) * 99))
+                self.finalizing.emit(value, stage)
+
+            if audio is not None:
+                report(-1, "写入音轨")
             tracks = audio.stop() if audio is not None else []
+
+            report(-1, "结束编码")
             writer.close()
             writer = None
 
             if tracks:
                 try:
-                    mux_audio(ffmpeg, video_tmp, tracks, output)
+                    mux_audio(
+                        ffmpeg, video_tmp, tracks, output,
+                        duration=duration,
+                        on_progress=lambda p: report(p, "封装音轨"),
+                    )
                 except Exception as exc:
                     self.notice.emit(f"音频封装失败，已保留无声视频：{exc}")
-                    remux_faststart(ffmpeg, video_tmp, output)
+                    report(-1, "封装音轨")
+                    remux_faststart(
+                        ffmpeg, video_tmp, output,
+                        duration=duration,
+                        on_progress=lambda p: report(p, "整理文件索引"),
+                    )
             else:
-                remux_faststart(ffmpeg, video_tmp, output)
-
+                remux_faststart(
+                    ffmpeg, video_tmp, output,
+                    duration=duration,
+                    on_progress=lambda p: report(p, "整理文件索引"),
+                )
             if not output.exists() or output.stat().st_size == 0:
                 raise RuntimeError("编码结果为空，请检查 ffmpeg 是否完整")
             self.finished.emit(str(output))
