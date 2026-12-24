@@ -12,6 +12,12 @@
   现在改回 `-frag_duration 500000`（0.5 秒）。封装那两秒的收益不值得拿画面连贯性换。
 - 0.3.21 的进度条、按钮置灰、跨盘另存进度全部保留。
 
+### 打包
+- MSI 与免安装 exe 现在带 Authenticode 签名（自签名证书 `CN=MarkRec, O=MarkRec, C=CN`）。
+  证书公钥在 `installer/certs/MarkRec-codesign.cer`，导入「受信任的根证书颁发机构」后
+  发布者显示 `MarkRec`、不再弹未知发布者；签名/信任脚本见 `installer/sign-local.ps1`、
+  `installer/trust-cert.ps1`，说明见 `docs/签名与证书.md`。
+
 ## [0.3.21] - 2026-12-24
 
 ### 修复

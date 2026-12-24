@@ -34,6 +34,7 @@
 | 自己不入镜 | 工具条、录制控制条、提示气泡用 `WDA_EXCLUDEFROMCAPTURE` 排除出抓屏 |
 | 检查更新 | 设置窗口里点「检查更新」查 GitHub Releases 最新版；只给链接，不自动下载、不自动安装 |
 | MSI + 免安装 exe | WiX 装 MSI（完成页带「创建桌面快捷方式」复选框），另可出单文件 exe |
+| 代码签名 | 官方产物带 Authenticode 签名（自签名证书 `CN=MarkRec`）；导入 `installer/certs/MarkRec-codesign.cer` 后发布者显示 MarkRec，见 [docs/签名与证书.md](docs/签名与证书.md) |
 
 ![录制控制条](docs/images/ui-record-bar.png)
 
