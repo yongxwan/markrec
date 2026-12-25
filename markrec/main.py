@@ -150,9 +150,55 @@ def _check_update_cli() -> int:
     return code
 
 
+def _probe_grab_cli() -> int:
+    """`--probe-grab`：只测抓帧器能不能起来、单帧要多久。
+
+    给打包后的 exe 用：确认 DXGI 依赖在冻结环境里也在，顺便把 4K 抓帧耗时打出来。
+    """
+    import time as _t
+
+    from .devices import list_monitors
+    from .fastgrab import LAST_ERRORS, make_grabber
+
+    mons = list_monitors()
+    if mons:
+        m = mons[0]                     # mss 的顺序里第一块就是主屏
+        region = {"left": m["left"], "top": m["top"],
+                  "width": m["width"], "height": m["height"]}
+    else:
+        region = {"left": 0, "top": 0, "width": 1280, "height": 720}
+
+    g = make_grabber(region)
+    n = 0
+    worst = 0.0
+    total = 0.0
+    frames = 0
+    t_end = _t.perf_counter() + 2.0
+    while _t.perf_counter() < t_end:
+        t0 = _t.perf_counter()
+        frame = g.acquire()
+        dt = (_t.perf_counter() - t0) * 1000
+        n += 1
+        worst = max(worst, dt)
+        total += dt
+        if frame is not None:
+            frames += 1
+            g.release(frame)
+        else:
+            _t.sleep(0.002)
+    g.close()
+    print(f"抓帧器 {g.name}  区域 {region['width']}x{region['height']}  "
+          f"取帧 {frames} 次  平均 {total / max(1, n):.2f} ms  最差 {worst:.1f} ms")
+    if LAST_ERRORS:
+        print("回落原因：" + "；".join(f"{k}={v}" for k, v in LAST_ERRORS.items()))
+    return 0
+
+
 def main() -> int:
     if "--check-update" in sys.argv:
         return _check_update_cli()
+    if "--probe-grab" in sys.argv:
+        return _probe_grab_cli()
 
     from ._crash import install as _install_crash_log
 

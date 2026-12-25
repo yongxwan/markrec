@@ -56,6 +56,8 @@ Step "2/3 PyInstaller onefile 打包"
     --hidden-import markrec.capture.scroller `
         --hidden-import mss `
         --collect-all mss `
+    --hidden-import dxcam `
+    --collect-all dxcam `
     --collect-all sounddevice `
     --collect-all soundcard `
     --exclude-module PySide6.QtQml `

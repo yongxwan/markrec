@@ -13,7 +13,7 @@
         MarkRec-<版本>-x64.msi
 #>
 param(
-    [string]$Version = "0.3.24",
+    [string]$Version = "0.3.25",
     # 指定解释器（虚拟环境 / 多版本并存时用），默认走 PATH 里的 python
     [string]$Python = "python",
     [switch]$SkipDeps,
@@ -52,6 +52,8 @@ if (-not $SkipPyInstaller) {
         --hidden-import markrec.capture.scroller `
         --hidden-import mss `
         --collect-all mss `
+        --hidden-import dxcam `
+        --collect-all dxcam `
         --collect-all sounddevice `
         --collect-all soundcard `
         --exclude-module PySide6.QtQml `

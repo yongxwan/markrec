@@ -26,7 +26,7 @@ from PIL import Image
 from .annotations import AnnotationLayer, LayerCompositor
 from .audio import AudioCapture
 from .cursor_spotlight import CursorSpotlight, cursor_position
-from .fastgrab import make_grabber
+from .fastgrab import LAST_ERRORS, make_grabber
 from .ffmpeg_utils import (
     DEFAULT_QUALITY,
     ENCODER_LABELS,
@@ -408,6 +408,11 @@ class Recorder(QObject):
         deadline = start
         last_tick = start
         self.grabber_name = grabber.name
+        if getattr(grabber, "name", "") != "dxgi" and LAST_ERRORS:
+            self._log(
+                "抓帧器回落：dxgi 不可用（"
+                + "；".join(f"{k}={v}" for k, v in LAST_ERRORS.items()) + "）"
+            )
         try:
             while not self._stop_event.is_set():
                 if errors:
