@@ -70,7 +70,7 @@ class _MicStream:
             )
             self._stream.start()
             self._active = True
-            self.started_at = time.perf_counter()
+            # started_at 交给回调里的第一块数据来填（见 _callback）
             return True
         except Exception as exc:
             self.error = f"麦克风打开失败：{exc}"
@@ -82,6 +82,10 @@ class _MicStream:
             return
         block = np.array(indata, copy=True)
         with self._lock:
+            if self.started_at is None:
+                # 第一块数据真正到达的时刻才是音频内容的 0 点；
+                # 用 stream.start() 返回的时刻会早一个 block（1024 采样 ≈ 21 ms）
+                self.started_at = time.perf_counter()
             self._chunks.append(block)
         try:
             self.level = float(np.abs(block).max()) / 32768.0
@@ -137,7 +141,7 @@ class _LoopbackStream:
             self._active = True
             self._thread = threading.Thread(target=self._loop, daemon=True)
             self._thread.start()
-            self.started_at = time.perf_counter()
+            # started_at 交给 _loop 里第一块数据来填
             return True
         except Exception as exc:  # noqa: BLE001
             self.error = f"系统声音打开失败：{exc}"
@@ -156,6 +160,9 @@ class _LoopbackStream:
             pcm = np.clip(data, -1.0, 1.0) * 32767.0
             block = pcm.astype(np.int16)
             with self._lock:
+                if self.started_at is None:
+                    # 环回设备打开很慢（实测 ~1 秒），真正的 0 点是第一块数据到达时
+                    self.started_at = time.perf_counter()
                 self._chunks.append(block)
             try:
                 self.level = float(np.abs(block).max()) / 32768.0
@@ -218,18 +225,39 @@ class AudioCapture:
             self.started_at = stamp
 
     def stop(self) -> List[Path]:
-        paths: List[Path] = []
+        """停止采集，返回各条音轨的 WAV 路径（顺序：系统声音在前，麦克风在后）。"""
+        return [path for _label, path in self.stop_tracks()]
+
+    def stop_tracks(self) -> List[tuple]:
+        """停止采集，返回 [(label, path)]，label 为 system / mic。
+
+        带 label 是为了和 `snapshot_starts()` 一一对上：某一路失败没产出文件时，
+        另一路的偏移量不能跟着错位。
+        """
+        out: List[tuple] = []
         if self._system is not None:
             path = self._system.close(self._system_path)
             if path:
-                paths.append(path)
+                out.append(("system", path))
             self._system = None
         if self._mic is not None:
             path = self._mic.close(self._mic_path)
             if path:
-                paths.append(path)
+                out.append(("mic", path))
             self._mic = None
-        return paths
+        return out
+
+    def snapshot_starts(self) -> List[tuple]:
+        """(label, started_at)，顺序与 stop() 返回的路径一致：先系统声音，后麦克风。
+
+        必须在 stop() 之前调用——stop() 会把两路都拆掉。
+        """
+        out: List[tuple] = []
+        for label, stream in (("system", self._system), ("mic", self._mic)):
+            if stream is None:
+                continue
+            out.append((label, stream.started_at))
+        return out
 
     @property
     def mic_level(self) -> float:

@@ -19,7 +19,7 @@
     卸载时由 DesktopShortcutCleanup 组件里的 RemoveFile 清理。
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <?define Version = "0.3.23" ?>
+  <?define Version = "0.3.24" ?>
 
   <Package Name="MarkRec"
            Manufacturer="MarkRec Project"

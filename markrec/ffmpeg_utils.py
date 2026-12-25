@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
@@ -231,6 +232,9 @@ class FFmpegWriter:
         self.encoder = encoder
         self.output = Path(output)
         self.frames_written = 0
+        # 第一帧真正写进管道的时刻（perf_counter）。这就是成片时间轴上的 0 点，
+        # 音轨要按它来对齐——片头标题帧也会算进去，否则音频会整体提前一个片头的长度。
+        self.first_write_at: Optional[float] = None
         self._log_path = Path(tempfile.mkstemp(prefix="markrec_ffmpeg_", suffix=".log")[1])
         self._log = open(self._log_path, "wb")
         cmd = [
@@ -289,6 +293,8 @@ class FFmpegWriter:
                 if not written:
                     raise RuntimeError(self.error_text() or "写入 ffmpeg 失败")
                 view = view[written:]
+            if self.first_write_at is None:
+                self.first_write_at = time.perf_counter()
             self.frames_written += 1
         except (BrokenPipeError, ValueError) as exc:
             raise RuntimeError(self.error_text() or str(exc)) from exc
@@ -400,7 +406,7 @@ def _run_ffmpeg_with_progress(cmd: list, duration: Optional[float], on_progress)
 
 def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
               duration: Optional[float] = None, on_progress=None,
-              audio_offset: float = 0.0) -> Path:
+              audio_offset=0.0) -> Path:
     """把已编码的视频与音频封装成 MP4。
 
     audio 可以是单个 WAV（0.2 的麦克风老路径），也可以是 WAV 列表：
@@ -410,14 +416,26 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
     duration 是视频时长（秒），给了就能把封装进度报出来；on_progress 收到
     0–1 的比例，-1 表示「正在收尾、进度不可知」。
 
-    audio_offset 是「音轨比画面早开始多少秒」：麦克风/环回设备打开有几十到
-    两百毫秒的启动延迟，不校正的话口型和字音就对不上。正数从音轨头部裁掉，
-    负数在音轨头部补静音。
+    audio_offset 是音轨相对成片时间轴 0 点要平移的秒数：正数从音轨头部裁掉
+    （音轨录得比画面早），负数在头部补静音（音轨起得比画面晚）。可以传一个数
+    （所有音轨同偏移），也可以传与音轨一一对应的列表——麦克风和环回设备的
+    启动耗时差很多（实测环回要 ~1 秒），必须一路一路算。
     """
     tracks = [audio] if not isinstance(audio, (list, tuple)) else list(audio)
     tracks = [Path(t) for t in tracks]
     video = Path(video)
     output = Path(output)
+
+    if isinstance(audio_offset, (list, tuple)):
+        shifts = [float(x) for x in audio_offset][: len(tracks)]
+        shifts += [0.0] * (max(0, len(tracks) - len(shifts)))
+    else:
+        try:
+            shifts = [float(audio_offset)] * len(tracks)
+        except (TypeError, ValueError):
+            shifts = [0.0] * len(tracks)
+    shifts = [0.0 if abs(s) < 0.03 else max(-30.0, min(30.0, s)) for s in shifts]
+
     base = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(video),
@@ -425,27 +443,23 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
     for track in tracks:
         base += ["-i", str(track)]
 
-    shift = 0.0
-    try:
-        shift = float(audio_offset)
-    except (TypeError, ValueError):
-        shift = 0.0
-    if abs(shift) < 0.05:
-        shift = 0.0
-
-    def _sync_filter() -> str:
+    def _sync_filter(index: int) -> str:
+        shift = shifts[index] if index < len(shifts) else 0.0
         if not shift:
             return ""
         if shift > 0:
-            return f"atrim=start={shift:.3f},asetpts=PTS-STARTPTS,"
-        return f"adelay={int(round(-shift * 1000))}:all=1,"
+            return f"atrim=start={shift:.3f},asetpts=PTS-STARTPTS"
+        return f"adelay={int(round(-shift * 1000))}:all=1"
 
-    fix = _sync_filter()
+    # 输出长度钉死在视频时长上：音轨被延后（补静音）后可能比视频长，
+    # 只靠 -shortest 有时压不住，会出现最后几帧定格、音轨还在走
+    trim = ["-t", f"{float(duration):.3f}"] if duration else []
 
     if len(tracks) == 1:
         audio_args = []
+        fix = _sync_filter(0)
         if fix:
-            audio_args = ["-af", fix.rstrip(",")]
+            audio_args = ["-af", fix]
         cmd = base + [
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "copy",
@@ -454,6 +468,7 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
             "-ac", "1",
             *audio_args,
             "-shortest",
+            *trim,
             "-movflags", "+faststart",
         ]
     else:
@@ -467,8 +482,9 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
                 "aformat=sample_fmts=fltp:channel_layouts=mono",
                 f"volume={gains[index]}",
             ]
+            fix = _sync_filter(index)
             if fix:
-                parts.append(fix.rstrip(","))
+                parts.append(fix)
             chains.append(f"[{index + 1}:a]" + ",".join(parts) + f"[{label}]")
             labels.append(f"[{label}]")
         chains.append(
@@ -482,6 +498,7 @@ def mux_audio(ffmpeg: str, video: Path, audio, output: Path,
             "-b:a", "160k",
             "-ac", "1",
             "-shortest",
+            *trim,
             "-movflags", "+faststart",
         ]
     cmd = cmd + [str(output)]

@@ -49,3 +49,4 @@ build-exe/
 
 # 历史发布压缩包（走 Release 附件，不进仓库）
 markrec-v*.zip
+SHA256SUMS.txt
